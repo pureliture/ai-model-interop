@@ -33,6 +33,7 @@ def test_health_batches_all_privileges_without_caching(monkeypatch):
     normalized = " ".join(sql.split())
     assert "has_schema_privilege(%s, 'USAGE')" in normalized
     assert "has_function_privilege('pg_catalog.pg_advisory_xact_lock(bigint)', 'EXECUTE')" in normalized
+    assert "has_function_privilege('pg_catalog.pg_try_advisory_xact_lock(bigint)', 'EXECUTE')" in normalized
     assert "bool_and(has_table_privilege(table_name, privilege))" in normalized
     assert "FROM unnest(%s::text[]) AS tables(table_name)" in normalized
     assert "CROSS JOIN unnest(%s::text[]) AS privileges(privilege)" in normalized

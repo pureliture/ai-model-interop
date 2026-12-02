@@ -57,6 +57,7 @@
     "COST_DAILY_LIMIT_USD": {"type": "budget"},
     "COST_ADMISSION_WORKERS": {"type": "integer", "min": 1, "max": 64},
     "COST_ADMISSION_TIMEOUT_SECONDS": {"type": "number", "min": 0.5, "max": 30},
+    "COST_ADVISORY_LOCK_RETRY_SECONDS": {"type": "number", "min": 0.05, "max": 2},
     "COST_ADMIN_ENABLED": {"type": "boolean"},
     "COST_ADMIN_API_KEY": {"type": "secret"},
     "COST_RECONCILIATION_ENABLED": {"type": "boolean"},
