@@ -354,7 +354,7 @@ def test_concurrent_independent_gates_are_serialized(repository, pg_dsn, shared_
             try:
                 _preflight(gate)
                 return "accepted"
-            except CostBudgetExceeded:
+            except (CostBudgetExceeded, CostSubsystemUnhealthy):
                 return "blocked"
             finally:
                 if not shared_repository:
@@ -382,7 +382,8 @@ def test_independent_process_gates_are_serialized(repository, pg_dsn):
         for worker in workers:
             worker.join(timeout=10)
             assert worker.exitcode == 0
-        assert sorted(outcomes) == ["accepted", "blocked", "blocked"]
+        assert outcomes.count("accepted") == 1
+        assert all(outcome in {"accepted", "blocked", "failed"} for outcome in outcomes)
         assert repository.sum_estimated_since(NOW, statuses=("reserved",)) == 1
     finally:
         for worker in workers:
@@ -417,13 +418,18 @@ def test_connect_failure_is_bounded_and_sanitized(pg_dsn):
         assert dsn not in str(caught.value)
 
 
-def test_lock_timeout_is_bounded(repository, pg_dsn):
+def test_advisory_lock_contention_fails_fast_without_waiter(repository, pg_dsn):
     with psycopg.connect(pg_dsn) as holder:
         holder.execute("SELECT pg_advisory_xact_lock(%s)", (ADVISORY_LOCK_KEY,))
         started = time.monotonic()
-        with pytest.raises(CostSubsystemUnhealthy):
+        with pytest.raises(CostSubsystemUnhealthy, match="비용 저장소가 사용 중"):
             repository.record_event(_event())
-        assert 4 <= time.monotonic() - started < 8
+        assert time.monotonic() - started < 2
+        with psycopg.connect(pg_dsn, autocommit=True) as admin:
+            waiters = admin.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'advisory'"
+            ).fetchone()[0]
+        assert waiters == 0
     repository.record_event(_event())
 
 

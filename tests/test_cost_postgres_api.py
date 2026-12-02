@@ -5,6 +5,7 @@ import contextlib
 import json
 import socket
 import threading
+import time
 from decimal import Decimal
 
 import httpx
@@ -359,6 +360,8 @@ def test_independent_apps_serialize_each_http_attempt_at_exact_budget(tmp_path, 
                 clients[index % 2].post("/v1/chat/completions", json=chat_payload() | {"max_tokens": 1})
                 for index in range(4)
             ))
+            # Short application-side retry preserves the original 429 budget-block
+            # semantics; only a long-held lock fails closed as 503.
             assert sorted(result.status_code for result in results) == [200, 429, 429, 429]
             assert sum(provider.calls for provider in providers) == 1
     asyncio.run(run())
@@ -468,7 +471,7 @@ def test_slow_database_does_not_block_health_or_subscription_stream(tmp_path, pg
     asyncio.run(run())
 
 
-def test_actual_postgres_lock_wait_does_not_stop_other_requests(tmp_path, pg_dsn, monkeypatch):
+def test_advisory_lock_contention_fails_fast_without_stopping_other_requests(tmp_path, pg_dsn, monkeypatch):
     from openai_compatible_bridge.core import postgres_cost_repository
 
     apply_migrations(pg_dsn)
@@ -486,46 +489,33 @@ def test_actual_postgres_lock_wait_does_not_stop_other_requests(tmp_path, pg_dsn
         "forecast_usage": main._chat_forecast_usage(payload),
         "provider": (model_config or {}).get("provider", "vertex"),
     }
-    # Real health IO is preparation, outside the timed advisory-lock admission lane.
+    # Real health IO is preparation, outside the non-blocking advisory lock lane.
     accounting.ledger.check_health()
-    # pool이 이미 만든 연결을 재사용하면 아래 capture_connect가 관측하지 못한다.
-    # admission 스레드가 새 물리 연결을 만들도록 pool을 닫아 초기화한다.
-    accounting.ledger.close()
     completion = threading.Event()
-    admission_thread = threading.local()
+    preflight_entered = threading.Event()
+    preflight_finished = threading.Event()
     preflight_lock = threading.Lock()
     preflight_used = False
-    admission_pid = None
+    preflight_elapsed = -1.0
     original_preflight = accounting.gate.preflight
-    original_connection_connect = psycopg.Connection.connect.__func__
-
-    def capture_connect(cls, *args, **kwargs):
-        nonlocal admission_pid
-        conn = original_connection_connect(cls, *args, **kwargs)
-        if getattr(admission_thread, "active", False):
-            with preflight_lock:
-                admission_pid = conn.info.backend_pid
-        return conn
-
-    monkeypatch.setattr(psycopg.Connection, "connect", classmethod(capture_connect))
 
     def lock_preflight(**kwargs):
-        nonlocal preflight_used
+        nonlocal preflight_used, preflight_elapsed
         try:
             with preflight_lock:
                 if preflight_used or kwargs != expected_preflight:
                     raise AssertionError("lock admission requires one exact matching attempt")
                 preflight_used = True
-            admission_thread.active = True
+            preflight_entered.set()
+            started = time.monotonic()
+            # Execute the real gate once; SQL failures must propagate unchanged.
             try:
-                # Execute the real gate once; SQL errors must still propagate unchanged.
-                reservation = original_preflight(**kwargs)
-                assert reservation is not None
-                return reservation
+                return original_preflight(**kwargs)
             finally:
-                admission_thread.active = False
+                preflight_elapsed = time.monotonic() - started
+                preflight_finished.set()
         finally:
-            # Keep the worker in flight even if SQL fails before the HTTP assertion.
+            # Keep the admission worker in flight until the HTTP assertion completes.
             completion.wait()
 
     accounting._preflight = lock_preflight
@@ -541,51 +531,26 @@ def test_actual_postgres_lock_wait_does_not_stop_other_requests(tmp_path, pg_dsn
             await blocker.execute("SELECT pg_advisory_lock(%s)", (ADVISORY_LOCK_KEY,))
             pending = asyncio.create_task(client.post("/v1/chat/completions", json=paid_payload))
             try:
-                async def wait_for_lock():
-                    while True:
-                        cursor = await blocker.execute(
-                            """
-                            SELECT EXISTS (
-                                SELECT 1 FROM pg_stat_activity activity
-                                JOIN pg_locks waiter ON waiter.pid = activity.pid
-                                WHERE activity.datname = current_database()
-                                    AND waiter.database = (
-                                        SELECT oid FROM pg_database
-                                        WHERE datname = current_database()
-                                    )
-                                    AND waiter.locktype = 'advisory' AND NOT waiter.granted
-                                    AND %s = ANY(pg_blocking_pids(activity.pid))
-                            )
-                            """,
-                            (blocker.info.backend_pid,),
-                        )
-                        if (await cursor.fetchone())[0]:
-                            return
-                        await asyncio.sleep(0.001)
-                await asyncio.wait_for(wait_for_lock(), 8)
+                await asyncio.wait_for(asyncio.to_thread(preflight_entered.wait, 8), 9)
                 health, stream = await asyncio.wait_for(asyncio.gather(
                     client.get("/healthz"),
                     client.post("/v1/chat/completions", json=chat_payload(True, subscription=True)),
                 ), 0.1)
                 assert health.status_code == 200 and "[DONE]" in stream.text
-                response = await pending
-                assert response.status_code == 503 and paid.calls == 0
                 assert preflight_used
                 assert accounting.metrics()["admission_in_flight"] == 1
                 assert not completion.is_set()
+                response = await asyncio.wait_for(pending, 2)
             finally:
-                try:
-                    await blocker.execute("SELECT pg_advisory_unlock(%s)", (ADVISORY_LOCK_KEY,))
-                finally:
-                    completion.set()
-                    try:
-                        await pending
-                    finally:
-                        async def drain_admission():
-                            while accounting.metrics()["admission_in_flight"]:
-                                await asyncio.sleep(0.001)
-                        await asyncio.wait_for(drain_admission(), 8)
-            rows = await asyncio.to_thread(accounting.ledger.fetch_events)
-            assert len(rows) == 1 and rows[0]["status"] == "reserved"
-            assert paid.calls == 0
+                completion.set()
+                with contextlib.suppress(asyncio.CancelledError, asyncio.TimeoutError):
+                    await pending
+                await asyncio.wait_for(asyncio.to_thread(preflight_finished.wait, 8), 9)
+            assert response.status_code == 503 and paid.calls == 0
+            assert 0 <= preflight_elapsed < 2
+            async with await psycopg.AsyncConnection.connect(pg_dsn) as probe:
+                waiters = await probe.execute(
+                    "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'advisory'"
+                )
+                assert (await waiters.fetchone())[0] == 0
     asyncio.run(run())

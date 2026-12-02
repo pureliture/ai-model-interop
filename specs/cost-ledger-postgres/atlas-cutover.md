@@ -17,7 +17,7 @@ Ubuntu 운영 runtime 배포 증거는 Atlas가 별도로 확보해야 한다.
 ## 저장소와 admission 계약
 
 - PostgreSQL을 선택하면 `bridge_cost.cost_events`가 단일 admission authority다.
-  각 실제 provider HTTP 시도 직전에 같은 transaction의 advisory lock으로
+  각 실제 provider HTTP 시도 직전에 같은 transaction의 비차단 advisory lock(`pg_try_advisory_xact_lock`)으로
   예산 검사와 forecast 예약을 원자적으로 수행한다. 캐시는 사용하지 않는다.
   Embedding batch, repair/retry, stream fallback도 각각 별도 예약을 거친다.
 - 모든 pod는 같은 DB·lock 계약·billing 분류·가격·한도·UTC 기준을 사용한다.
@@ -110,8 +110,7 @@ uv run python -m openai_compatible_bridge.core.cost_schema --apply
 
 Record와 admission은 event loop 밖의 별도 executor에서 실행한다. 느린 logging도
 별도 executor로 격리하므로 event loop나 응답 전달을 기다리게 하지 않는다.
-단, record transaction의 advisory lock은 다른 유료 admission을 지연시킬 수 있다.
-이 경우 admission timeout으로 fail-closed한다. 이미 얻은 응답을 기록 때문에 회수하거나
+단, record transaction의 advisory lock이 다른 유료 admission에 이미 있으면 DB lock queue 없이 짧게 재시도한 뒤 fail-closed한다. 이미 얻은 응답을 기록 때문에 회수하거나
 기록 복구를 위해 provider를 다시 호출하지 않는다.
 
 Sticky 전역 latch는 없다. 이후 새 시도는 DB에 다시 판정하므로 건강한 DB가 돌아오면

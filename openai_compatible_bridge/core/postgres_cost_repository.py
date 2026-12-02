@@ -90,6 +90,16 @@ def _pool_timeout_seconds() -> float:
     return value if 0.1 <= value <= 30 else 3.0
 
 
+def _advisory_lock_retry_seconds() -> float:
+    """try lock 재시도 예산. DB lock queue에 서지 않고 앱에서만 짧게 기다린다."""
+    raw = os.getenv("COST_ADVISORY_LOCK_RETRY_SECONDS", "0.5").strip()
+    try:
+        value = float(raw)
+    except ValueError:
+        return 0.5
+    return value if 0.05 <= value <= 2.0 else 0.5
+
+
 def _schema_verify_ttl_seconds() -> float:
     """schema 검증 캐시 TTL. 0이면 매 transaction마다 검증한다(fail-closed 최대)."""
     raw = os.getenv("COST_SCHEMA_VERIFY_TTL_SECONDS", "30").strip()
@@ -399,7 +409,17 @@ class PostgresCostRepository(ICostRepository):
         with self._connection() as conn:
             if outer:
                 self._verify_schema_cached(conn)
-                conn.execute("SELECT pg_advisory_xact_lock(%s)", (ADVISORY_LOCK_KEY,))
+                deadline = time.monotonic() + _advisory_lock_retry_seconds()
+                while True:
+                    row = conn.execute(
+                        "SELECT pg_try_advisory_xact_lock(%s)", (ADVISORY_LOCK_KEY,)
+                    ).fetchone()
+                    if row is not None and bool(next(iter(row.values()))):
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise CostSubsystemUnhealthy("PostgreSQL 비용 저장소가 사용 중입니다.")
+                    time.sleep(min(0.01, remaining))
                 yield
             else:
                 with conn.transaction():
@@ -430,6 +450,7 @@ class PostgresCostRepository(ICostRepository):
                     SELECT schema_allowed,
                            CASE WHEN schema_allowed THEN
                                has_function_privilege('pg_catalog.pg_advisory_xact_lock(bigint)', 'EXECUTE')
+                               AND has_function_privilege('pg_catalog.pg_try_advisory_xact_lock(bigint)', 'EXECUTE')
                            ELSE false END AS function_allowed
                     FROM schema_rights
                 )

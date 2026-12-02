@@ -13,7 +13,7 @@
 ## 전송 직전 판정
 
 - 각 실제 provider HTTP POST/stream 연결 직전에 판정한다. Embedding batch, repair, retry, stream fallback도 각각 별도 예약이다. HTTP transport 내부 자동 재시도는 사용하지 않는다.
-- 같은 transaction의 PostgreSQL advisory lock으로 `기간 내 확정 추정치 + 모든 미확정 예약 + 이번 forecast <= limit`을 원자적으로 검사하고 예약한다. 일별 기준은 UTC, short window는 설정 초 수다. 정확히 같은 금액은 허용한다.
+- 같은 transaction의 PostgreSQL 비차단 advisory lock(`pg_try_advisory_xact_lock`)으로 `기간 내 확정 추정치 + 모든 미확정 예약 + 이번 forecast <= limit`을 원자적으로 검사하고 예약한다. 일별 기준은 UTC, short window는 설정 초 수다. 정확히 같은 금액은 허용한다.
 - 모든 pod가 같은 DB·lock·분류·가격·한도 설정을 사용해야 한다. Forecast는 가격과 입력 추정치 기반이다. 분할 호출은 원 요청의 forecast 전체를 보수적으로 적용하고 repair는 변경된 모델과 forecast를 사용한다.
 - 보장은 **forecast admission의 직렬화**이지 실제 청구 총액의 엄격한 상한이 아니다. 실제 비용의 양의 오차 합 `sum(max(actual - forecast, 0))`만큼 예산을 초과할 수 있다. 알 수 없는 청구·가격 오차·usage 누락 때문에 **invoice 초과액의 유한한 절대 상한은 보장하지 않는다**.
 - 알려진 유효한 usage는 가격표 기반 actual 추정액으로 finalize한다. 확정 청구액은 아니다. 명시적 0은 허용하지만 missing/invalid usage를 가짜 0으로 채우지 않는다.
@@ -31,7 +31,7 @@
 | Shutdown | **1초** drain 후 대기 job drop. 실행 중 commit 결과는 불확실할 수 있음 |
 
 - Admission과 record는 event loop와 분리된 executor에서 실행한다. 느린 logging도 별도 executor로 격리해 event loop와 응답 전달을 막지 않는다.
-- Record의 DB advisory lock이 다른 유료 admission을 지연시킬 수 있다. 이때 해당 admission은 timeout으로 fail-closed하며 유료 전송을 하지 않는다.
+- Record의 DB advisory lock이 다른 유료 admission에 이미 있으면 DB lock queue에 서지 않고 `COST_ADVISORY_LOCK_RETRY_SECONDS`(기본 0.5초) 동안 앱에서 재시도한 뒤 fail-closed 하며 유료 전송을 하지 않는다.
 - Sticky 전역 latch는 없다. 이후 새 시도는 DB에 다시 판정하므로 복구된 DB를 자동으로 사용한다. 이전의 불확실한 예약/commit은 자동 retry·해제하지 않는다. 기록 복구를 위해 upstream을 재호출하지 않는다.
 - Queue는 best-effort이며 durable outbox나 exactly-once 기록 보장이 아니다. Queue 포화·DB 실패·종료로 usage가 유실될 수 있지만 예약은 남는다.
 - Non-stream 예산 초과는 HTTP 429 `budget_exceeded`, admission 불가는 HTTP 503 `cost_tracking_unavailable`다. Streaming gate는 headers 이후 generator 안에서 실행하므로 SSE error `budget_exceeded` / `cost_tracking_unavailable` / `cost_config_error`와 `[DONE]`을 보낸다. 거부된 시도는 유료 전송하지 않는다.

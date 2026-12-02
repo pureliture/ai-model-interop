@@ -41,7 +41,7 @@ PostgreSQL **17.11**이다. 운영 DSN이나 실제 비용 행을 사용하지 �
 - 초과 기록은 실제 invoice 상한을 입증하지 않는다. 실제 운영 provider·DB를 호출하지 않았고,
   sudden process kill의 정확한 유실 건수를 재구성하는 기능도 제공하지 않는다.
 
-- PostgreSQL 단일 authority, 캐시 없음, 여러 pod/process의 advisory-lock budget
+- PostgreSQL 단일 authority, 캐시 없음, 여러 pod/process의 비차단 advisory-lock budget
   검사와 forecast 예약 원자성. 각 실제 전송 직전 gate와 embedding batch,
   repair/retry/stream fallback의 개별 예약 및 거부 시 유료 전송 없음.
 - 명시적 `COST_PROVIDER_BILLING_JSON`, 누락/잘못된 분류 fail-closed,
@@ -51,7 +51,7 @@ PostgreSQL **17.11**이다. 운영 DSN이나 실제 비용 행을 사용하지 �
   DB connect/statement/lock 3/5/5초, 포화·장애 fail-closed와 새 시도의 DB 자동 회복.
 - I/O 없는 동기 enqueue, queue 256개·record worker 1개·retry 0회,
   shutdown 1초 drain 후 drop, 실행 중 commit 불확실성, 느린 logging 격리.
-  Record advisory lock이 다른 유료 admission을 지연시키는 경우의 timeout 차단.
+  Record advisory lock이 다른 유료 admission에 이미 있는 경우 DB lock queue 없는 짧은 재시도 후 fail-closed 차단.
 - Missing/invalid usage, upstream 오류·취소·queue 유실의 예약 유지,
   age/prune/restart 이후 PostgreSQL 예약 보존, 알려진 명시적 0 허용과 fake zero 금지.
   Actual price estimate는 확정 청구가 아니며 forecast 오차에 따른 invoice 상한은 없음.

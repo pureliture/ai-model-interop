@@ -476,7 +476,7 @@ Foundry chat alias는 선택적으로 `protocol`을 지정합니다. 허용값�
 
 #### 전송 직전의 공유 판정
 
-PostgreSQL 사용 시 `bridge_cost.cost_events`가 유일한 admission authority입니다. 캐시 없이 같은 transaction의 advisory lock으로 `기간 내 확정 추정치 + 모든 미확정 예약 + 이번 forecast <= limit`을 검사하고 예약합니다. 단기 window와 UTC 일 단위 한도에 각각 적용하며 같은 금액은 허용합니다. 모든 pod가 같은 DB와 분류·가격·한도·lock 계약을 사용해야 합니다.
+PostgreSQL 사용 시 `bridge_cost.cost_events`가 유일한 admission authority입니다. 캐시 없이 같은 transaction에서 비차단 advisory lock으로 `기간 내 확정 추정치 + 모든 미확정 예약 + 이번 forecast <= limit`을 검사하고 예약합니다. 다른 admission이 락을 보유하면 DB lock queue에 서지 않고 앱에서 짧게 재시도한 뒤 fail-closed 합니다. 단기 window와 UTC 일 단위 한도에 각각 적용하며 같은 금액은 허용합니다. 모든 pod가 같은 DB와 분류·가격·한도·lock 계약을 사용해야 합니다.
 
 예약은 요청 입구에서 한 번만 하는 것이 아니라 **각 실제 provider HTTP 전송 직전**에 수행합니다. Embedding batch, repair, retry, streaming fallback도 각각 새 판정과 예약을 거칩니다. 분할 호출은 원 요청의 forecast 전체를 보수적으로 적용하고 repair는 변경된 모델과 forecast를 사용합니다. HTTP transport의 숨은 자동 재시도는 사용하지 않습니다.
 
@@ -546,7 +546,7 @@ PostgreSQL에서는 기간 경계·prune·재시작으로 해제되지 않습니
 
 Admission은 별도의 worker pool(기본 **4개**, `COST_ADMISSION_WORKERS`)을 사용합니다. 모든 worker가 사용 중이면 요청은 슬롯을 기다리고, queue 대기와 DB 작업을 합친 `COST_ADMISSION_TIMEOUT_SECONDS`(기본 **10초**)가 끝난 경우에만 fail-closed 됩니다. Timeout 이후에도 이미 시작된 DB 작업은 끝날 때까지 worker 슬롯을 점유합니다. PostgreSQL 연결은 **pool**이 소유하며(`COST_LEDGER_POOL_MAX_SIZE`, 기본 8) admission마다 새 TCP 연결을 만들지 않습니다. 풀 고갈·DB 장애도 유료 upstream 호출 전에 거부합니다. schema 검증은 성공 결과를 `COST_SCHEMA_VERIFY_TTL_SECONDS`(기본 30초) 동안 캐시하고 실패는 캐시하지 않습니다. DB connect/statement/lock timeout은 각각 **3/5/5초**입니다. 느린 기록과 별도 executor의 logging은 event loop나 응답 전달을 기다리게 하지 않습니다.
 
-대기 중인 요청을 취소하면 대기 수에서 제외하며, 이미 시작된 DB 작업은 호출자 취소 후에도 완료까지 슬롯을 유지합니다. Worker에 작업을 제출하지 못하면 슬롯을 반환하고 `cost_tracking_unavailable`로 차단합니다. 풀의 물리 연결은 health 검사와 예산 예약 사이 및 후속 admission에서 재사용하지만, 예산 검사와 예약 자체는 매 호출마다 PostgreSQL transaction과 advisory lock으로 수행합니다. 풀 고갈 후 연결이 반환되면 다음 요청에서 다시 판정하며, 이전의 불확실한 예약을 자동 해제하거나 유료 요청을 자동 재전송하지 않습니다.
+대기 중인 요청을 취소하면 대기 수에서 제외하며, 이미 시작된 DB 작업은 호출자 취소 후에도 완료까지 슬롯을 유지합니다. Worker에 작업을 제출하지 못하면 슬롯을 반환하고 `cost_tracking_unavailable`로 차단합니다. 풀의 물리 연결은 health 검사와 예산 예약 사이 및 후속 admission에서 재사용하지만, 예산 검사와 예약 자체는 매 호출마다 PostgreSQL transaction과 비차단 advisory lock으로 수행합니다. 락이 이미 보유되면 DB lock queue 없이 짧게 재시도한 뒤 거부합니다. 풀 고갈 후 연결이 반환되면 다음 요청에서 다시 판정하며, 이전의 불확실한 예약을 자동 해제하거나 유료 요청을 자동 재전송하지 않습니다.
 
 Shutdown 시 **1초** 동안 drain한 뒤 남은 queue job을 버립니다. 실행 중인 commit의 결과는 불확실할 수 있습니다. Queue는 durable outbox가 아니며 sticky 전역 latch도 없습니다. 이후 새 시도는 DB 상태를 다시 확인하므로 DB가 복구되면 자동으로 새 admission이 가능하지만, 이전 미확정 예약을 자동 해제하거나 replay하지는 않습니다.
 
