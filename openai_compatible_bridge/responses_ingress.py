@@ -158,6 +158,7 @@ def responses_input_to_messages(
     system_parts: list[str] = []
     pending_reasoning: list[dict[str, Any]] = []
     saw_conversation_turn = False
+    extra_tools: list[dict[str, Any]] = []
 
     if instructions is not None:
         if not isinstance(instructions, str):
@@ -302,6 +303,23 @@ def responses_input_to_messages(
             messages.append(tool_msg)
             continue
 
+        if item_type == "additional_tools":
+            # codex 0.171+ ships tool namespaces as an input item. Hoist its
+            # namespace sub-tools into the top-level tool list (functions/custom).
+            for ns in item.get("tools") or []:
+                if not isinstance(ns, dict):
+                    continue
+                ns_name = str(ns.get("name") or "")
+                for sub in ns.get("tools") or []:
+                    if not isinstance(sub, dict):
+                        continue
+                    sub = dict(sub)
+                    name = str(sub.get("name") or "")
+                    if ns_name and name and "." not in name:
+                        sub["name"] = f"{ns_name}_{name}"
+                    extra_tools.append(sub)
+            saw_conversation_turn = True
+            continue
         if item_type in (None, "message"):
             effective_role = str(role or "user")
             if effective_role not in ("user", "assistant", "system", "developer"):
@@ -311,7 +329,7 @@ def responses_input_to_messages(
                 )
             # Responses output items carry `status`; replayed history echoes it on
             # message items even though the chat protocol has no such field.
-            extra = set(item) - {"type", "role", "content", "status"}
+            extra = set(item) - {"type", "role", "content", "status", "id"}
             if extra:
                 field = sorted(extra)[0]
                 raise ResponsesBadRequest(
@@ -373,7 +391,7 @@ def responses_input_to_messages(
     if system_parts:
         messages = [{"role": "system", "content": "\n\n".join(system_parts)}, *messages]
 
-    return messages, inferred_custom_tools
+    return messages, inferred_custom_tools, extra_tools
 
 
 def responses_tools_to_openai(tools: Any) -> tuple[list[dict[str, Any]] | None, set[str]]:
@@ -551,7 +569,7 @@ def parse_responses_chat_params(
     if raw_input is None:
         raise ResponsesBadRequest("input is required.", param="input")
 
-    messages, input_custom_tools = responses_input_to_messages(
+    messages, input_custom_tools, input_extra_tools = responses_input_to_messages(
         raw_input,
         instructions=payload.get("instructions"),
         state_cache=state_cache,
@@ -636,6 +654,14 @@ def parse_responses_chat_params(
         )
 
     openai_tools, tool_custom_names = responses_tools_to_openai(payload.get("tools"))
+    hoisted_tools, hoisted_custom = responses_tools_to_openai(input_extra_tools or None)
+    merged_tools: list[dict[str, Any]] = []
+    if openai_tools:
+        merged_tools.extend(openai_tools)
+    if hoisted_tools:
+        merged_tools.extend(hoisted_tools)
+    openai_tools = merged_tools or None
+    tool_custom_names = tool_custom_names | hoisted_custom
     tool_choice = responses_tool_choice_to_openai(payload.get("tool_choice"))
     response_format = _parse_responses_format(payload)
 
