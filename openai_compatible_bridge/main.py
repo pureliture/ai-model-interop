@@ -2319,6 +2319,7 @@ async def _responses_stream(
             response_id=response_id,
             model=params["model"],
             custom_tool_names=params.get("custom_tool_names"),
+            tool_bindings=params.get("_responses_tool_bindings"),
         )
         accumulated_text_parts: list[str] = []
 
@@ -2561,6 +2562,7 @@ async def create_responses(
                 model=params["model"],
                 response_id=response_id,
                 custom_tool_names=params.get("custom_tool_names"),
+                tool_bindings=params.get("_responses_tool_bindings"),
             )
     except (CostBudgetExceeded, CostConfigError, CostSubsystemUnhealthy) as exc:
         return _cost_tracking_error_response(exc)

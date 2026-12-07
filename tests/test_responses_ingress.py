@@ -8,6 +8,7 @@ import pytest
 
 from openai_compatible_bridge.core.conversation_state import ConversationStateCache
 from openai_compatible_bridge.core.images import validate_messages
+from openai_compatible_bridge.core.tool_bindings import stable_exposed_name
 from openai_compatible_bridge.responses_ingress import (
     ResponsesBadRequest,
     ResponsesStreamState,
@@ -486,33 +487,38 @@ def test_stream_emits_reasoning_item_before_text() -> None:
     assert history["thinking_blocks"][0]["id"] == "rs_1"
 
 
-def test_additional_tools_hoist_bare_names_descriptions_and_merge_with_tools() -> None:
+def _valid_additional_tools(tools: list[dict], *, batch_id: str = "batch-1") -> dict:
+    return {"type": "additional_tools", "id": batch_id, "role": "developer", "tools": tools}
+
+
+def _valid_namespace(name: str, tools: list[dict]) -> dict:
+    return {"type": "namespace", "name": name, "description": f"{name} tools", "tools": tools}
+
+
+def test_additional_tools_static_namespace_uses_stable_alias_and_merges_with_tools() -> None:
     params = parse_responses_chat_params(
         {
             "model": "jetbrains:gpt-6.1-terra",
             "input": [
-                {
-                    "type": "additional_tools",
-                    "tools": [
-                        {
-                            "name": "multi_agent",
-                            "tools": [
-                                {
-                                    "type": "function",
-                                    "name": "exec",
-                                    "description": "Execute a command.",
-                                    "parameters": {"type": "object", "properties": {}},
-                                },
-                                {
-                                    "type": "function",
-                                    "name": "spawn_agent",
-                                    "description": "Spawn a worker.",
-                                    "parameters": {"type": "object", "properties": {}},
-                                },
-                            ],
-                        }
-                    ],
-                },
+                _valid_additional_tools([
+                    _valid_namespace(
+                        "multi_agent",
+                        [
+                            {
+                                "type": "function",
+                                "name": "exec",
+                                "description": "Execute a command.",
+                                "parameters": {"type": "object", "properties": {}},
+                            },
+                            {
+                                "type": "function",
+                                "name": "spawn_agent",
+                                "description": "Spawn a worker.",
+                                "parameters": {"type": "object", "properties": {}},
+                            },
+                        ],
+                    )
+                ]),
                 {"type": "message", "role": "user", "content": "run the task"},
             ],
             "tools": [
@@ -526,144 +532,99 @@ def test_additional_tools_hoist_bare_names_descriptions_and_merge_with_tools() -
         }
     )
 
+    exec_alias = stable_exposed_name("function", "multi_agent", "exec")
+    spawn_alias = stable_exposed_name("function", "multi_agent", "spawn_agent")
     names = [tool["function"]["name"] for tool in params["tools"]]
-    assert names == ["read_file", "exec", "spawn_agent"]
+    assert names == ["read_file", exec_alias, spawn_alias]
     assert params["tools"][1]["function"]["description"] == (
-        "[Tool name to call: exec] Execute a command. (Part of the multi_agent tool group.)"
+        f"[Call exactly as: {exec_alias}. Logical tool: multi_agent.exec.] Execute a command."
     )
     assert params["tools"][2]["function"]["description"] == (
-        "[Tool name to call: spawn_agent] Spawn a worker. (Part of the multi_agent tool group.)"
+        f"[Call exactly as: {spawn_alias}. Logical tool: multi_agent.spawn_agent.] Spawn a worker."
     )
 
 
-def test_additional_tools_empty_namespace_omits_group_suffix() -> None:
+def test_additional_tools_empty_namespace_name_is_rejected() -> None:
+    with pytest.raises(ResponsesBadRequest) as exc:
+        parse_responses_chat_params(
+            {
+                "model": "jetbrains:gpt-6.1-terra",
+                "input": [
+                    _valid_additional_tools([
+                        _valid_namespace("", [{"type": "function", "name": "exec", "description": "Run."}])
+                    ]),
+                    "go",
+                ],
+            }
+        )
+    assert exc.value.code == "invalid_request_error"
+
+
+def test_additional_tools_malformed_entries_are_rejected_without_pii(caplog) -> None:
+    import logging
+
+    with caplog.at_level(logging.WARNING, logger="openai_compatible_bridge.responses_ingress"):
+        with pytest.raises(ResponsesBadRequest) as exc:
+            parse_responses_chat_params(
+                {
+                    "model": "jetbrains:gpt-6.1-terra",
+                    "input": [
+                        _valid_additional_tools([
+                            _valid_namespace(
+                                "tools_ns",
+                                [
+                                    {"type": "function", "name": "", "description": "empty secret"},
+                                ],
+                            )
+                        ]),
+                        "go",
+                    ],
+                }
+            )
+
+    assert exc.value.code == "invalid_request_error"
+    assert "empty secret" not in exc.value.message
+    assert "empty secret" not in caplog.text
+
+
+def test_additional_tools_same_bare_name_across_namespaces_is_not_first_wins() -> None:
     params = parse_responses_chat_params(
         {
             "model": "jetbrains:gpt-6.1-terra",
             "input": [
-                {
-                    "type": "additional_tools",
-                    "tools": [
-                        {
-                            "name": "",
-                            "tools": [
-                                {"type": "function", "name": "exec", "description": "Run."}
-                            ],
-                        }
-                    ],
-                },
+                _valid_additional_tools([
+                    _valid_namespace("one", [{"type": "function", "name": "exec", "description": "first"}]),
+                    _valid_namespace("two", [
+                        {"type": "function", "name": "exec", "description": "second"},
+                        {"type": "function", "name": "read_file", "description": "namespaced read"},
+                    ]),
+                ]),
                 "go",
+            ],
+            "tools": [
+                {"type": "function", "name": "read_file", "description": "top-level", "parameters": {"type": "object", "properties": {}}},
             ],
         }
     )
 
-    exec_tool = params["tools"][0]["function"]
-    assert exec_tool["description"] == "[Tool name to call: exec] Run."
-
-
-def test_additional_tools_invalid_entries_are_dropped_and_logged_without_pii(caplog) -> None:
-    import logging
-
-    with caplog.at_level(logging.WARNING, logger="openai_compatible_bridge.responses_ingress"):
-        params = parse_responses_chat_params(
-            {
-                "model": "jetbrains:gpt-6.1-terra",
-                "input": [
-                    {
-                        "type": "additional_tools",
-                        "tools": [
-                            "not-a-namespace",
-                            {
-                                "name": "tools_ns",
-                                "tools": [
-                                    "not-a-tool",
-                                    {"type": "function", "name": "", "description": "empty secret"},
-                                    {"type": "function", "name": "foo.bar", "description": "dotted secret"},
-                                    {"type": "function", "name": "bad name", "description": "space secret"},
-                                    {"type": "function", "name": "ns/tool", "description": "slash secret"},
-                                    {"type": "function", "name": "exec", "description": "valid secret description"},
-                                ],
-                            },
-                        ],
-                    },
-                    "go",
-                ],
-            }
-        )
-
-    assert [tool["function"]["name"] for tool in params["tools"]] == ["exec"]
-    hoist_records = [
-        json.loads(record.getMessage())
-        for record in caplog.records
-        if record.getMessage().startswith("{") and "responses_additional_tools_hoisted" in record.getMessage()
+    expected = [
+        "read_file",
+        stable_exposed_name("function", "one", "exec"),
+        stable_exposed_name("function", "two", "exec"),
+        stable_exposed_name("function", "two", "read_file"),
     ]
-    assert hoist_records
-    payload = hoist_records[-1]
-    assert payload["event"] == "responses_additional_tools_hoisted"
-    assert payload["hoisted_count"] == 1
-    assert payload["dropped_count"] == 6
-    assert payload["namespaces"] == ["tools_ns"]
-    assert payload["hoisted_tools"] == ["exec"]
-    reasons = [entry["reason"] for entry in payload["dropped"]]
-    assert reasons == ["invalid_namespace", "invalid_tool", "empty_name", "invalid_name", "invalid_name", "invalid_name"]
-    assert "secret" not in caplog.text
-    assert "foo.bar" not in caplog.text
-    assert "bad name" not in caplog.text
-    assert "ns/tool" not in caplog.text
+    assert [tool["function"]["name"] for tool in params["tools"]] == expected
+    assert len(set(expected)) == len(expected)
 
 
-def test_additional_tools_duplicate_names_are_deduplicated(caplog) -> None:
-    import logging
-
-    with caplog.at_level(logging.WARNING, logger="openai_compatible_bridge.responses_ingress"):
-        params = parse_responses_chat_params(
-            {
-                "model": "jetbrains:gpt-6.1-terra",
-                "input": [
-                    {
-                        "type": "additional_tools",
-                        "tools": [
-                            {"name": "one", "tools": [{"type": "function", "name": "exec", "description": "first"}]},
-                            {"name": "two", "tools": [
-                                {"type": "function", "name": "exec", "description": "duplicate"},
-                                {"type": "function", "name": "read_file", "description": "top-level duplicate"},
-                            ]},
-                        ],
-                    },
-                    "go",
-                ],
-                "tools": [
-                    {"type": "function", "name": "read_file", "description": "top-level", "parameters": {"type": "object", "properties": {}}},
-                ],
-            }
-        )
-
-    names = [tool["function"]["name"] for tool in params["tools"]]
-    assert names == ["read_file", "exec"]
-    assert params["tools"][1]["function"]["description"] == "[Tool name to call: exec] first (Part of the one tool group.)"
-    dedup_records = [
-        json.loads(record.getMessage())
-        for record in caplog.records
-        if "responses_additional_tools_deduplicated" in record.getMessage()
-    ]
-    assert dedup_records[-1]["dropped_count"] == 2
-    assert dedup_records[-1]["dropped"] == [
-        {"reason": "duplicate_name", "tool": "exec"},
-        {"reason": "duplicate_name", "tool": "read_file"},
-    ]
-
-
-def test_additional_tools_duplicate_custom_shadowed_by_top_level_is_not_custom() -> None:
+def test_additional_tools_custom_alias_is_tracked_without_shadowing_default_function() -> None:
     params = parse_responses_chat_params(
         {
             "model": "jetbrains:gpt-6.1-terra",
             "input": [
-                {
-                    "type": "additional_tools",
-                    "tools": [
-                        {"name": "agent", "tools": [{"type": "custom", "name": "apply_patch", "description": "patch"}]}
-                    ],
-                },
+                _valid_additional_tools([
+                    _valid_namespace("agent", [{"type": "custom", "name": "apply_patch", "description": "patch"}])
+                ]),
                 "go",
             ],
             "tools": [
@@ -672,30 +633,11 @@ def test_additional_tools_duplicate_custom_shadowed_by_top_level_is_not_custom()
         }
     )
 
-    assert [tool["function"]["name"] for tool in params["tools"]] == ["apply_patch"]
-    assert "apply_patch" not in params["custom_tool_names"]
-
-
-def test_additional_tools_custom_tools_are_tracked() -> None:
-    params = parse_responses_chat_params(
-        {
-            "model": "jetbrains:gpt-6.1-terra",
-            "input": [
-                {
-                    "type": "additional_tools",
-                    "tools": [
-                        {"name": "patching", "tools": [{"type": "custom", "name": "apply_patch", "description": "patch files"}]}
-                    ],
-                },
-                "go",
-            ],
-        }
-    )
-
-    assert params["custom_tool_names"] == {"apply_patch"}
-    assert params["tools"][0]["function"]["name"] == "apply_patch"
-    assert params["tools"][0]["function"]["parameters"]["required"] == ["input"]
-    assert params["tools"][0]["function"]["description"].startswith("[Tool name to call: apply_patch] ")
+    custom_alias = stable_exposed_name("custom", "agent", "apply_patch")
+    assert [tool["function"]["name"] for tool in params["tools"]] == ["apply_patch", custom_alias]
+    assert params["custom_tool_names"] == {custom_alias}
+    assert params["tools"][1]["function"]["parameters"]["required"] == ["input"]
+    assert params["tools"][1]["function"]["description"].startswith(f"[Call exactly as: {custom_alias}. Logical tool: agent.apply_patch.]")
 
 
 def test_message_item_id_is_allowed_on_user_assistant_and_developer_messages() -> None:
