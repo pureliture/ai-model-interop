@@ -315,8 +315,10 @@ def responses_input_to_messages(
                         continue
                     sub = dict(sub)
                     name = str(sub.get("name") or "")
-                    if ns_name and name and "." not in name:
-                        sub["name"] = f"{ns_name}_{name}"
+                    if not name or "." in name:
+                        # upstream rejects names outside ^[a-zA-Z0-9_-]+$ and we
+                        # cannot route a renamed tool back to codex's runtime.
+                        continue
                     extra_tools.append(sub)
             saw_conversation_turn = True
             continue
