@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import copy
+import time
 from typing import Any
 from urllib.parse import quote, urlsplit, urlunsplit
 
@@ -25,6 +26,7 @@ from openai_compatible_bridge.providers.jetbrains_oauth import JetBrainsOAuthErr
 from openai_compatible_bridge.core.cost_tracking import NormalizedUsage
 from openai_compatible_bridge.core.http_timeout import http_timeout_seconds
 from openai_compatible_bridge.core.protocol_stream import ProtocolStream
+from openai_compatible_bridge.core.tls import build_tls_verify
 from openai_compatible_bridge.core.images import normalize_content
 from openai_compatible_bridge.core.provider_adapter import (
     map_http_error_for_provider,
@@ -224,10 +226,86 @@ class JetBrainsChatClient:
         self._active_resolved_config: dict[str, Any] | None = None
         oauth_path = os.getenv("JETBRAINS_AI_OAUTH_FILE", "").strip()
         self.oauth_store = JetBrainsOAuthStore(oauth_path) if oauth_path and token is None and not self.token else None
-        self.http = httpx.AsyncClient(timeout=httpx.Timeout(HTTP_TIMEOUT_SECONDS))
+        self.http = httpx.AsyncClient(timeout=httpx.Timeout(HTTP_TIMEOUT_SECONDS), verify=build_tls_verify())
 
     async def close(self) -> None:
         await self.http.aclose()
+
+    async def ping(self, *, timeout: float = 5.0) -> dict[str, Any]:
+        """Check configured authentication and upstream reachability without exposing secrets."""
+        unreachable = {
+            "healthy": False,
+            "reachable": False,
+            "status_code": None,
+            "latency_ms": 0.0,
+        }
+        if not self.base_url:
+            return {
+                **unreachable,
+                "configured": False,
+                "auth_ready": False,
+                "error": "JETBRAINS_AI_BASE_URL is not configured.",
+            }
+        try:
+            token = await self._request_token()
+        except VertexAPIError as exc:
+            return {
+                **unreachable,
+                "configured": exc.code != "provider_config_error",
+                "auth_ready": False,
+                "error": exc.message,
+            }
+
+        headers = _grazie_headers(
+            "openai",
+            token,
+            auth_mode=self.auth_mode,
+            grazie_agent=self.grazie_agent,
+        )
+        started = time.monotonic()
+        try:
+            resp = await self.http.head(f"{self.base_url}/", headers=headers, timeout=timeout)
+        except httpx.TimeoutException:
+            return {
+                **unreachable,
+                "configured": True,
+                "auth_ready": True,
+                "error": "JetBrains upstream ping timed out.",
+            }
+        except httpx.RequestError as exc:
+            return {
+                **unreachable,
+                "configured": True,
+                "auth_ready": True,
+                "error": f"JetBrains upstream connection error ({type(exc).__name__}).",
+            }
+        latency_ms = round((time.monotonic() - started) * 1000.0, 1)
+        base = {
+            "configured": True,
+            "reachable": True,
+            "status_code": resp.status_code,
+            "latency_ms": latency_ms,
+        }
+        if resp.status_code in (401, 403):
+            return {
+                **base,
+                "healthy": False,
+                "auth_ready": False,
+                "error": "JetBrains upstream rejected authentication.",
+            }
+        if resp.status_code >= 500:
+            return {
+                **base,
+                "healthy": False,
+                "auth_ready": True,
+                "error": f"JetBrains upstream returned HTTP {resp.status_code}.",
+            }
+        return {
+            **base,
+            "healthy": True,
+            "auth_ready": True,
+            "error": None,
+        }
 
     def _protocol(self, resolved_config: dict[str, Any] | None, *, model: str | None = None) -> str:
         cfg = resolved_config or {}
@@ -314,7 +392,11 @@ class JetBrainsChatClient:
         try:
             return await self.oauth_store.access_token()
         except JetBrainsOAuthError as exc:
-            raise VertexAPIError(503, str(exc), code="provider_auth_error") from None
+            raise VertexAPIError(
+                401,
+                f"{exc} Re-authenticate with: uv run python -m openai_compatible_bridge.jetbrains_login --output <oauth-file>",
+                code="provider_auth_error",
+            ) from None
 
     @staticmethod
     def _build_openai_request_body(
@@ -807,7 +889,10 @@ class JetBrainsChatClient:
         protocol = self._protocol(resolved_config, model=native_model)
         effective_config = {**(resolved_config or {}), "provider_model": native_model, "protocol": protocol}
         request_client = copy.copy(self)
-        request_client.token = await self._request_token()
+        effective_token = ((resolved_config or {}).get("api_key") or self.token or "").strip()
+        if not effective_token:
+            effective_token = await self._request_token()
+        request_client.token = effective_token
         prev_cfg = request_client._active_resolved_config
         request_client._active_resolved_config = effective_config
         try:

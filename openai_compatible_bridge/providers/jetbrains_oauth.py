@@ -15,6 +15,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from openai_compatible_bridge.core.tls import build_tls_verify
+
 
 class JetBrainsOAuthError(Exception):
     """민감한 원본 응답이나 자격 증명을 포함하지 않는 오류."""
@@ -90,7 +92,7 @@ class JetBrainsOAuthStore:
                 state["refresh_in_progress"] = True
                 self._write(state)
                 requested_at = time.time()
-                with httpx.Client(timeout=self.timeout, follow_redirects=False, trust_env=False) as client:
+                with httpx.Client(timeout=self.timeout, follow_redirects=False, trust_env=False, verify=build_tls_verify()) as client:
                     response = client.post(endpoint, data=form, headers={"Accept": "application/json"})
                 if response.status_code != 200:
                     raise JetBrainsOAuthError("OAuth 갱신이 실패했습니다. 독립 자격 증명을 다시 발급하세요.")

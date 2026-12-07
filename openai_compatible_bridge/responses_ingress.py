@@ -8,12 +8,25 @@ the bridge's internal OpenAI-shape chat pipeline.
 from __future__ import annotations
 
 import json
+import logging
 import time
 import uuid
+from dataclasses import dataclass
 from typing import Any
 
 from openai_compatible_bridge.core.conversation_state import ConversationStateCache
+from openai_compatible_bridge.core.tool_bindings import (
+    LogicalToolKey,
+    ToolBindingError,
+    ToolBindingSet,
+    build_tool_binding_set,
+    canonical_namespace,
+    validate_additional_tools_batch,
+)
 from openai_compatible_bridge.core.transforms import STANDARD_REASONING_EFFORTS
+
+
+logger = logging.getLogger("openai_compatible_bridge.responses_ingress")
 
 
 class ResponsesBadRequest(Exception):
@@ -146,11 +159,100 @@ def extract_custom_tool_input(raw_arguments: Any) -> str | None:
     return raw_arguments if stringified is None else stringified
 
 
+def scan_additional_tools_batches(input_value: Any) -> list[dict[str, Any]]:
+    """Collect and validate additional_tools batches before replay conversion."""
+    if isinstance(input_value, str):
+        return []
+    if not isinstance(input_value, list):
+        return []
+    batches: list[dict[str, Any]] = []
+    for index, item in enumerate(input_value):
+        if not isinstance(item, dict) or item.get("type") != "additional_tools":
+            continue
+        try:
+            validate_additional_tools_batch(item, param=f"input[{index}]")
+        except ToolBindingError as exc:
+            raise ResponsesBadRequest(exc.message, param=exc.param, code=exc.code) from exc
+        batches.append(item)
+    return batches
+
+
+@dataclass(frozen=True, slots=True)
+class RestoredToolCall:
+    item_type: str
+    name: str
+    namespace: str | None
+    arguments: str | None
+    input: str | None
+    unbound: bool
+
+
+def restore_tool_call(
+    *,
+    exposed_name: str,
+    raw_arguments_or_input: Any,
+    bindings: ToolBindingSet | None,
+    legacy_custom_names: set[str],
+) -> RestoredToolCall:
+    """Restore one upstream flat tool call through exact request-local inverse bindings."""
+    binding = bindings.exposed_to_binding.get(exposed_name) if bindings is not None else None
+    unbound = False
+    if binding is not None:
+        kind = binding.key.kind
+        logical_name = binding.key.name
+        namespace = None if binding.key.namespace == "functions" else binding.key.namespace
+    elif exposed_name in legacy_custom_names:
+        kind = "custom"
+        logical_name = exposed_name
+        namespace = None
+    else:
+        kind = "function"
+        logical_name = exposed_name
+        namespace = None
+        unbound = True
+
+    if unbound and bindings is not None and bindings.bindings:
+        logger.warning(json.dumps({
+            "event": "responses_tool_call_unbound",
+            "exposed_name": exposed_name,
+        }, ensure_ascii=False, sort_keys=True))
+
+    if kind == "custom":
+        return RestoredToolCall(
+            item_type="custom_tool_call",
+            name=logical_name,
+            namespace=namespace,
+            arguments=None,
+            input=extract_custom_tool_input(raw_arguments_or_input),
+            unbound=unbound,
+        )
+
+    if isinstance(raw_arguments_or_input, str):
+        arguments = raw_arguments_or_input
+    else:
+        try:
+            arguments = json.dumps(raw_arguments_or_input, ensure_ascii=False)
+        except (TypeError, ValueError):
+            raise ResponsesBadRequest(
+                "Upstream tool call arguments cannot be represented as JSON.",
+                param="output",
+            )
+    return RestoredToolCall(
+        item_type="function_call",
+        name=logical_name,
+        namespace=namespace,
+        arguments=arguments,
+        input=None,
+        unbound=unbound,
+    )
+
+
 def responses_input_to_messages(
     input_value: Any,
     *,
     instructions: str | None = None,
     state_cache: ConversationStateCache | None = None,
+    tool_bindings: ToolBindingSet | None = None,
 ) -> tuple[list[dict[str, Any]], set[str]]:
     """Normalize Responses `instructions` and `input` into internal OpenAI-shape messages."""
     messages: list[dict[str, Any]] = []
@@ -234,16 +336,35 @@ def responses_input_to_messages(
         if item_type in ("function_call", "custom_tool_call"):
             saw_conversation_turn = True
             call_id = str(item.get("call_id") or item.get("id") or "")
-            name = str(item.get("name") or "")
-            if not name:
+            raw_name = item.get("name")
+            if not isinstance(raw_name, str) or not raw_name:
                 raise ResponsesBadRequest(
                     f"input[{index}] ({item_type}) requires a non-empty name.",
                     param="input",
                 )
+            raw_namespace = item.get("namespace")
+            if raw_namespace is not None and not isinstance(raw_namespace, str):
+                raise ResponsesBadRequest(
+                    f"input[{index}] ({item_type}).namespace must be a string when provided.",
+                    param="input",
+                )
+            logical_namespace = canonical_namespace(raw_namespace)
+            kind = "function" if item_type == "function_call" else "custom"
+            key = LogicalToolKey(kind=kind, namespace=logical_namespace, name=raw_name)
+            if tool_bindings is not None and key in tool_bindings.logical_to_exposed:
+                upstream_name = tool_bindings.logical_to_exposed[key]
+            elif logical_namespace != "functions":
+                raise ResponsesBadRequest(
+                    f"input[{index}] ({item_type}) references undeclared namespace tool {logical_namespace}.{raw_name}.",
+                    param="input",
+                    code="invalid_request_error",
+                )
+            else:
+                upstream_name = raw_name
             if not call_id:
-                call_id = f"call_{name}_{index}"
+                call_id = f"call_{raw_name}_{index}"
             if item_type == "custom_tool_call":
-                inferred_custom_tools.add(name)
+                inferred_custom_tools.add(upstream_name)
                 raw_input = item.get("input", "")
                 args_str = json.dumps(
                     {"input": _stringify_input_value(raw_input)},
@@ -264,7 +385,7 @@ def responses_input_to_messages(
             tc_entry = {
                 "id": call_id,
                 "type": "function",
-                "function": {"name": name, "arguments": args_str},
+                "function": {"name": upstream_name, "arguments": args_str},
             }
             if messages and messages[-1].get("role") == "assistant":
                 messages[-1].setdefault("tool_calls", []).append(tc_entry)
@@ -302,6 +423,8 @@ def responses_input_to_messages(
             messages.append(tool_msg)
             continue
 
+        if item_type == "additional_tools":
+            continue
         if item_type in (None, "message"):
             effective_role = str(role or "user")
             if effective_role not in ("user", "assistant", "system", "developer"):
@@ -311,7 +434,7 @@ def responses_input_to_messages(
                 )
             # Responses output items carry `status`; replayed history echoes it on
             # message items even though the chat protocol has no such field.
-            extra = set(item) - {"type", "role", "content", "status"}
+            extra = set(item) - {"type", "role", "content", "status", "id"}
             if extra:
                 field = sorted(extra)[0]
                 raise ResponsesBadRequest(
@@ -377,87 +500,24 @@ def responses_input_to_messages(
 
 
 def responses_tools_to_openai(tools: Any) -> tuple[list[dict[str, Any]] | None, set[str]]:
-    """Normalize flat/nested function tools and wrap freeform custom tools (`apply_patch`)."""
-    if tools is None:
+    """Compatibility wrapper exposing the binding builder's flat upstream tools."""
+    try:
+        binding_set = build_tool_binding_set(
+            top_level_tools=tools,
+            additional_tools_batches=(),
+        )
+    except ToolBindingError as exc:
+        raise ResponsesBadRequest(exc.message, param=exc.param, code=exc.code) from exc
+    if not binding_set.upstream_tools:
         return None, set()
-    if not isinstance(tools, list):
-        raise ResponsesBadRequest("tools must be an array.", param="tools")
-    if not tools:
-        return None, set()
-
-    openai_tools: list[dict[str, Any]] = []
-    custom_tool_names: set[str] = set()
-    for index, tool in enumerate(tools):
-        if not isinstance(tool, dict):
-            raise ResponsesBadRequest(f"tools[{index}] must be an object.", param="tools")
-        tool_type = tool.get("type", "function")
-        if tool_type == "function":
-            fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
-            name = fn.get("name")
-            if not isinstance(name, str) or not name.strip():
-                raise ResponsesBadRequest(
-                    f"tools[{index}].name must be a non-empty string.",
-                    param="tools",
-                )
-            parameters = fn.get("parameters")
-            if parameters is not None and not isinstance(parameters, dict):
-                raise ResponsesBadRequest(
-                    f"tools[{index}].parameters must be a JSON Schema object.",
-                    param="tools",
-                )
-            openai_tools.append(
-                {
-                    "type": "function",
-                    "function": {
-                        "name": name.strip(),
-                        "description": str(fn.get("description") or ""),
-                        "parameters": parameters or {"type": "object", "properties": {}},
-                    },
-                }
-            )
-        elif tool_type == "custom":
-            name = tool.get("name")
-            if not isinstance(name, str) or not name.strip():
-                raise ResponsesBadRequest(
-                    f"tools[{index}].name must be a non-empty string.",
-                    param="tools",
-                )
-            clean_name = name.strip()
-            custom_tool_names.add(clean_name)
-            description = str(
-                tool.get("description")
-                or f"Freeform custom tool '{clean_name}'. Provide the raw text payload in the 'input' string argument."
-            )
-            openai_tools.append(
-                {
-                    "type": "function",
-                    "function": {
-                        "name": clean_name,
-                        "description": description,
-                        "parameters": {
-                            "type": "object",
-                            "properties": {
-                                "input": {
-                                    "type": "string",
-                                    "description": f"Raw freeform text input for {clean_name}.",
-                                }
-                            },
-                            "required": ["input"],
-                            "additionalProperties": False,
-                        },
-                    },
-                }
-            )
-        else:
-            raise ResponsesBadRequest(
-                f"Unsupported tool type in tools[{index}]: {tool_type!r}.",
-                param="tools",
-            )
-
-    return openai_tools, custom_tool_names
+    return [dict(tool) for tool in binding_set.upstream_tools], set(binding_set.custom_exposed_names)
 
 
-def responses_tool_choice_to_openai(tool_choice: Any) -> str | dict[str, Any] | None:
+def responses_tool_choice_to_openai(
+    tool_choice: Any,
+    *,
+    tool_bindings: ToolBindingSet,
+) -> str | dict[str, Any] | None:
     if tool_choice is None:
         return None
     if isinstance(tool_choice, str):
@@ -467,24 +527,99 @@ def responses_tool_choice_to_openai(tool_choice: Any) -> str | dict[str, Any] | 
             f"Unsupported tool_choice value: {tool_choice!r}.",
             param="tool_choice",
         )
-    if isinstance(tool_choice, dict):
-        choice_type = tool_choice.get("type")
-        if choice_type in ("auto", "none", "required"):
-            return str(choice_type)
-        if choice_type in ("function", "custom", "tool"):
-            fn_obj = tool_choice.get("function")
-            name = fn_obj.get("name") if isinstance(fn_obj, dict) else tool_choice.get("name")
-            if not isinstance(name, str) or not name.strip():
-                raise ResponsesBadRequest(
-                    f"tool_choice of type {choice_type!r} requires a non-empty name.",
-                    param="tool_choice",
-                )
-            return {"type": "function", "function": {"name": name.strip()}}
+    if not isinstance(tool_choice, dict):
+        raise ResponsesBadRequest("tool_choice must be a string or object.", param="tool_choice")
+
+    choice_type = tool_choice.get("type")
+    if choice_type in ("auto", "none", "required"):
+        return dict(tool_choice)
+    if not isinstance(choice_type, str) or not choice_type:
         raise ResponsesBadRequest(
-            f"Unsupported tool_choice type: {choice_type!r}.",
+            "tool_choice.type must be a non-empty string.",
             param="tool_choice",
         )
-    raise ResponsesBadRequest("tool_choice must be a string or object.", param="tool_choice")
+
+    if choice_type in ("function", "custom", "tool"):
+        fn_obj = tool_choice.get("function")
+        name = fn_obj.get("name") if isinstance(fn_obj, dict) else tool_choice.get("name")
+        if not isinstance(name, str) or name == "":
+            raise ResponsesBadRequest(
+                f"tool_choice of type {choice_type!r} requires a non-empty name.",
+                param="tool_choice",
+            )
+
+        raw_namespace = tool_choice.get("namespace") if "namespace" in tool_choice else None
+        if "namespace" in tool_choice and raw_namespace is not None and not isinstance(raw_namespace, str):
+            raise ResponsesBadRequest(
+                "tool_choice.namespace must be a string when provided.",
+                param="tool_choice",
+            )
+        kinds = ("function",) if choice_type == "function" else ("custom",) if choice_type == "custom" else ("function", "custom")
+        matches: list[str] = []
+
+        if "namespace" in tool_choice:
+            namespace = canonical_namespace(raw_namespace)
+            for kind in kinds:
+                exposed = tool_bindings.logical_to_exposed.get(
+                    LogicalToolKey(kind=kind, namespace=namespace, name=name)
+                )
+                if exposed is not None and exposed not in matches:
+                    matches.append(exposed)
+        else:
+            for kind in kinds:
+                exposed = tool_bindings.logical_to_exposed.get(
+                    LogicalToolKey(kind=kind, namespace="functions", name=name)
+                )
+                if exposed is not None and exposed not in matches:
+                    matches.append(exposed)
+            if not matches:
+                for binding in tool_bindings.bindings:
+                    if binding.key.name == name and binding.key.kind in kinds and binding.exposed_name not in matches:
+                        matches.append(binding.exposed_name)
+
+        if not matches:
+            raise ResponsesBadRequest(
+                f"tool_choice references unknown tool {name!r}.",
+                param="tool_choice",
+                code="invalid_request_error",
+            )
+        if len(matches) > 1:
+            raise ResponsesBadRequest(
+                f"tool_choice for tool {name!r} is ambiguous across namespaces; provide tool_choice.namespace.",
+                param="tool_choice",
+                code="invalid_request_error",
+            )
+        return {"type": "function", "function": {"name": matches[0]}}
+
+    unsupported_choice_types = {
+        "allowed_tools",
+        "file_search",
+        "computer",
+        "computer_use_preview",
+        "web_search",
+        "web_search_2025_08_26",
+        "mcp",
+        "code_interpreter",
+        "programmatic_tool_calling",
+        "image_generation",
+        "local_shell",
+        "shell",
+        "tool_search",
+        "web_search_preview",
+        "web_search_preview_2025_03_11",
+        "apply_patch",
+    }
+    if choice_type in unsupported_choice_types:
+        raise ResponsesBadRequest(
+            f"tool_choice type {choice_type!r} is valid Responses input but is not supported by this flattening bridge mode.",
+            param="tool_choice",
+            code="unsupported_parameter",
+        )
+    raise ResponsesBadRequest(
+        f"Unknown or malformed tool_choice type: {choice_type!r}.",
+        param="tool_choice",
+        code="invalid_request_error",
+    )
 
 
 def _parse_responses_format(payload: dict[str, Any]) -> dict[str, Any] | None:
@@ -551,10 +686,27 @@ def parse_responses_chat_params(
     if raw_input is None:
         raise ResponsesBadRequest("input is required.", param="input")
 
+    additional_tools_batches = scan_additional_tools_batches(raw_input)
+    try:
+        binding_set = build_tool_binding_set(
+            top_level_tools=payload.get("tools"),
+            additional_tools_batches=additional_tools_batches,
+        )
+    except ToolBindingError as exc:
+        raise ResponsesBadRequest(exc.message, param=exc.param, code=exc.code) from exc
+    if binding_set.bindings:
+        logger.info(json.dumps({
+            "event": "responses_tool_bindings_built",
+            "binding_count": len(binding_set.bindings),
+            "custom_count": len(binding_set.custom_exposed_names),
+            "namespaces": sorted({binding.key.namespace for binding in binding_set.bindings}),
+        }, ensure_ascii=False, sort_keys=True))
+
     messages, input_custom_tools = responses_input_to_messages(
         raw_input,
         instructions=payload.get("instructions"),
         state_cache=state_cache,
+        tool_bindings=binding_set,
     )
 
     if prior_messages:
@@ -635,8 +787,12 @@ def parse_responses_chat_params(
             param="parallel_tool_calls",
         )
 
-    openai_tools, tool_custom_names = responses_tools_to_openai(payload.get("tools"))
-    tool_choice = responses_tool_choice_to_openai(payload.get("tool_choice"))
+    openai_tools = [dict(tool) for tool in binding_set.upstream_tools] or None
+    tool_custom_names = set(binding_set.custom_exposed_names)
+    tool_choice = responses_tool_choice_to_openai(
+        payload.get("tool_choice"),
+        tool_bindings=binding_set,
+    )
     response_format = _parse_responses_format(payload)
 
     custom_tool_names = prior_custom_tools | input_custom_tools | tool_custom_names
@@ -656,6 +812,7 @@ def parse_responses_chat_params(
         "response_format": response_format,
         "custom_tool_names": custom_tool_names,
         "previous_response_id": previous_response_id,
+        "_responses_tool_bindings": binding_set,
     }
 
 
@@ -745,6 +902,7 @@ def openai_result_to_responses(
     model: str,
     response_id: str | None = None,
     custom_tool_names: set[str] | None = None,
+    tool_bindings: ToolBindingSet | None = None,
 ) -> dict[str, Any]:
     """Convert internal {text, tool_calls, finish_reason, usage} into an OpenAI Responses object."""
     rid = response_id or new_response_id()
@@ -789,41 +947,29 @@ def openai_result_to_responses(
         if not isinstance(call, dict):
             call = {"id": None, "function": {"name": "", "arguments": call}}
         fn = call.get("function") if isinstance(call.get("function"), dict) else {}
-        name = str(fn.get("name") or "")
-        call_id = str(call.get("id") or f"call_{name or 'tool'}_{index}")
+        exposed_name = str(fn.get("name") or "")
+        call_id = str(call.get("id") or f"call_{exposed_name or 'tool'}_{index}")
         raw_args = fn.get("arguments", "{}")
-        if name in custom_names:
-            output_items.append(
-                {
-                    "id": f"ctc_{uuid.uuid4().hex[:24]}",
-                    "type": "custom_tool_call",
-                    "status": "completed",
-                    "call_id": call_id,
-                    "name": name,
-                    "input": extract_custom_tool_input(raw_args),
-                }
-            )
+        restored = restore_tool_call(
+            exposed_name=exposed_name,
+            raw_arguments_or_input=raw_args,
+            bindings=tool_bindings,
+            legacy_custom_names=custom_names,
+        )
+        item: dict[str, Any] = {
+            "id": f"{'ctc' if restored.item_type == 'custom_tool_call' else 'fc'}_{uuid.uuid4().hex[:24]}",
+            "type": restored.item_type,
+            "status": "completed",
+            "call_id": call_id,
+            "name": restored.name,
+        }
+        if restored.namespace is not None:
+            item["namespace"] = restored.namespace
+        if restored.item_type == "custom_tool_call":
+            item["input"] = restored.input
         else:
-            if isinstance(raw_args, str):
-                args_str = raw_args
-            else:
-                try:
-                    args_str = json.dumps(raw_args, ensure_ascii=False)
-                except (TypeError, ValueError):
-                    raise ResponsesBadRequest(
-                        "Upstream tool call arguments cannot be represented as JSON.",
-                        param="output",
-                    )
-            output_items.append(
-                {
-                    "id": f"fc_{uuid.uuid4().hex[:24]}",
-                    "type": "function_call",
-                    "status": "completed",
-                    "call_id": call_id,
-                    "name": name,
-                    "arguments": args_str,
-                }
-            )
+            item["arguments"] = restored.arguments
+        output_items.append(item)
 
     usage_obj = _responses_usage_object(result.get("usage"))
     status, incomplete_details = _responses_status(finish_reason if isinstance(finish_reason, str) else "stop")
@@ -851,10 +997,12 @@ class ResponsesStreamState:
         response_id: str,
         model: str,
         custom_tool_names: set[str] | None = None,
+        tool_bindings: ToolBindingSet | None = None,
     ) -> None:
         self.response_id = response_id
         self.model = model
         self.custom_tool_names = set(custom_tool_names or ())
+        self.tool_bindings = tool_bindings
         self.created_at = int(time.time())
         self.started = False
         self.msg_item_id = f"msg_{uuid.uuid4().hex[:24]}"
@@ -978,6 +1126,8 @@ class ResponsesStreamState:
         for item in (event.get("reasoning_items") or []) if reasoning_replay_enabled() else []:
             if not isinstance(item, dict):
                 continue
+            if self.msg_open:
+                out.extend(self._close_message())
             reason_id = str(item.get("id") or f"rs_{uuid.uuid4().hex[:24]}")
             summary = item.get("summary") if isinstance(item.get("summary"), list) else []
             output_index = len(self.completed_items)
@@ -1080,20 +1230,26 @@ class ResponsesStreamState:
 
         for key in sorted(self.tool_buffers):
             buf = self.tool_buffers[key]
-            name = buf["name"]
-            call_id = buf["id"] or f"call_{name or 'tool'}_{key}"
+            exposed_name = buf["name"]
+            call_id = buf["id"] or f"call_{exposed_name or 'tool'}_{key}"
             raw_args = buf["arguments"]
             output_index = len(self.completed_items)
+            restored = restore_tool_call(
+                exposed_name=exposed_name,
+                raw_arguments_or_input=raw_args,
+                bindings=self.tool_bindings,
+                legacy_custom_names=self.custom_tool_names,
+            )
 
-            if name in self.custom_tool_names:
+            if restored.item_type == "custom_tool_call":
                 item_id = f"ctc_{uuid.uuid4().hex[:24]}"
-                custom_input = extract_custom_tool_input(raw_args)
+                custom_input = restored.input
                 added_item = {
                     "id": item_id,
                     "type": "custom_tool_call",
                     "status": "in_progress",
                     "call_id": call_id,
-                    "name": name,
+                    "name": restored.name,
                     "input": "",
                 }
                 done_item = {
@@ -1101,9 +1257,12 @@ class ResponsesStreamState:
                     "type": "custom_tool_call",
                     "status": "completed",
                     "call_id": call_id,
-                    "name": name,
+                    "name": restored.name,
                     "input": custom_input,
                 }
+                if restored.namespace is not None:
+                    added_item["namespace"] = restored.namespace
+                    done_item["namespace"] = restored.namespace
                 self.completed_items.append(done_item)
                 out.append(
                     responses_sse_event(
@@ -1140,13 +1299,13 @@ class ResponsesStreamState:
                 )
             else:
                 item_id = f"fc_{uuid.uuid4().hex[:24]}"
-                args_str = raw_args if raw_args.strip() else "{}"
+                args_str = restored.arguments if restored.arguments and restored.arguments.strip() else "{}"
                 added_item = {
                     "id": item_id,
                     "type": "function_call",
                     "status": "in_progress",
                     "call_id": call_id,
-                    "name": name,
+                    "name": restored.name,
                     "arguments": "",
                 }
                 done_item = {
@@ -1154,9 +1313,12 @@ class ResponsesStreamState:
                     "type": "function_call",
                     "status": "completed",
                     "call_id": call_id,
-                    "name": name,
+                    "name": restored.name,
                     "arguments": args_str,
                 }
+                if restored.namespace is not None:
+                    added_item["namespace"] = restored.namespace
+                    done_item["namespace"] = restored.namespace
                 self.completed_items.append(done_item)
                 out.append(
                     responses_sse_event(
