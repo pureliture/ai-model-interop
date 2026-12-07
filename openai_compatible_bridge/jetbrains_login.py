@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 
+from openai_compatible_bridge.core.tls import build_tls_verify
 from openai_compatible_bridge.providers.jetbrains_oauth import JetBrainsOAuthError, JetBrainsOAuthStore
 
 AUTH_URL = "https://junie.jetbrains.com/cli-auth"
@@ -82,7 +83,7 @@ def callback_server(state: str) -> HTTPServer:
 def exchange_code(code: str, verifier: str, port: int) -> dict:
     started = time.time()
     try:
-        with httpx.Client(timeout=30, follow_redirects=False, trust_env=False) as client:
+        with httpx.Client(timeout=30, follow_redirects=False, trust_env=False, verify=build_tls_verify()) as client:
             response = client.post(TOKEN_URL, data={
                 "grant_type": "authorization_code", "code": code, "code_verifier": verifier,
                 "client_id": CLIENT_ID, "redirect_uri": f"http://localhost:{port}",

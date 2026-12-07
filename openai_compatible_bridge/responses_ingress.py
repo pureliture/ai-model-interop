@@ -8,12 +8,18 @@ the bridge's internal OpenAI-shape chat pipeline.
 from __future__ import annotations
 
 import json
+import logging
+import re
 import time
 import uuid
 from typing import Any
 
 from openai_compatible_bridge.core.conversation_state import ConversationStateCache
 from openai_compatible_bridge.core.transforms import STANDARD_REASONING_EFFORTS
+
+
+logger = logging.getLogger("openai_compatible_bridge.responses_ingress")
+_VALID_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 class ResponsesBadRequest(Exception):
@@ -151,7 +157,7 @@ def responses_input_to_messages(
     *,
     instructions: str | None = None,
     state_cache: ConversationStateCache | None = None,
-) -> tuple[list[dict[str, Any]], set[str]]:
+) -> tuple[list[dict[str, Any]], set[str], list[dict[str, Any]]]:
     """Normalize Responses `instructions` and `input` into internal OpenAI-shape messages."""
     messages: list[dict[str, Any]] = []
     inferred_custom_tools: set[str] = set()
@@ -306,20 +312,30 @@ def responses_input_to_messages(
         if item_type == "additional_tools":
             # codex 0.171+ ships tool namespaces as an input item. Hoist its
             # namespace sub-tools into the top-level tool list (functions/custom).
+            hoisted_names: list[str] = []
+            namespaces: list[str] = []
+            dropped: list[dict[str, Any]] = []
             for ns in item.get("tools") or []:
                 if not isinstance(ns, dict):
+                    dropped.append({"reason": "invalid_namespace"})
                     continue
                 ns_name = str(ns.get("name") or "")
+                if ns_name and ns_name not in namespaces:
+                    namespaces.append(ns_name)
                 for sub in ns.get("tools") or []:
                     if not isinstance(sub, dict):
+                        dropped.append({"reason": "invalid_tool", "namespace": ns_name})
                         continue
                     sub = dict(sub)
                     name = str(sub.get("name") or "")
-                    if not name or "." in name:
+                    if not name or not _VALID_TOOL_NAME_RE.fullmatch(name):
                         # upstream rejects names outside ^[a-zA-Z0-9_-]+$ and we
                         # cannot route a renamed tool back to codex's runtime.
+                        dropped.append({
+                            "reason": "empty_name" if not name else "invalid_name",
+                            "namespace": ns_name,
+                        })
                         continue
-                    sub = dict(sub)
                     # The client runtime routes tool calls by bare name within
                     # its own namespace table; a prefixed or renamed call would
                     # come back as "unsupported call". Make the exact callable
@@ -328,6 +344,21 @@ def responses_input_to_messages(
                     sub["description"] = f"[Tool name to call: {name}] " + desc
                     if ns_name:
                         sub["description"] += f" (Part of the {ns_name} tool group.)"
+                    extra_tools.append(sub)
+                    hoisted_names.append(name)
+            log_payload = {
+                "event": "responses_additional_tools_hoisted",
+                "hoisted_count": len(hoisted_names),
+                "dropped_count": len(dropped),
+                "namespaces": namespaces,
+                "hoisted_tools": hoisted_names,
+                "dropped": dropped,
+            }
+            log_line = json.dumps(log_payload, ensure_ascii=False, sort_keys=True)
+            if dropped:
+                logger.warning(log_line)
+            else:
+                logger.info(log_line)
             saw_conversation_turn = True
             continue
         if item_type in (None, "message"):
@@ -666,12 +697,32 @@ def parse_responses_chat_params(
     openai_tools, tool_custom_names = responses_tools_to_openai(payload.get("tools"))
     hoisted_tools, hoisted_custom = responses_tools_to_openai(input_extra_tools or None)
     merged_tools: list[dict[str, Any]] = []
-    if openai_tools:
-        merged_tools.extend(openai_tools)
-    if hoisted_tools:
-        merged_tools.extend(hoisted_tools)
+    seen_tool_names: set[str] = set()
+    for tool in openai_tools or []:
+        name = str((tool.get("function") or {}).get("name") or "")
+        if name and name not in seen_tool_names:
+            seen_tool_names.add(name)
+            merged_tools.append(tool)
+    dedup_dropped: list[dict[str, str]] = []
+    kept_hoisted_names: set[str] = set()
+    for tool in hoisted_tools or []:
+        name = str((tool.get("function") or {}).get("name") or "")
+        if not name:
+            continue
+        if name in seen_tool_names:
+            dedup_dropped.append({"reason": "duplicate_name", "tool": name})
+            continue
+        seen_tool_names.add(name)
+        kept_hoisted_names.add(name)
+        merged_tools.append(tool)
+    if dedup_dropped:
+        logger.warning(json.dumps({
+            "event": "responses_additional_tools_deduplicated",
+            "dropped_count": len(dedup_dropped),
+            "dropped": dedup_dropped,
+        }, ensure_ascii=False, sort_keys=True))
     openai_tools = merged_tools or None
-    tool_custom_names = tool_custom_names | hoisted_custom
+    tool_custom_names = tool_custom_names | (hoisted_custom & kept_hoisted_names)
     tool_choice = responses_tool_choice_to_openai(payload.get("tool_choice"))
     response_format = _parse_responses_format(payload)
 
@@ -1014,6 +1065,8 @@ class ResponsesStreamState:
         for item in (event.get("reasoning_items") or []) if reasoning_replay_enabled() else []:
             if not isinstance(item, dict):
                 continue
+            if self.msg_open:
+                out.extend(self._close_message())
             reason_id = str(item.get("id") or f"rs_{uuid.uuid4().hex[:24]}")
             summary = item.get("summary") if isinstance(item.get("summary"), list) else []
             output_index = len(self.completed_items)

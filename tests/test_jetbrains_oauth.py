@@ -10,6 +10,7 @@ import pytest
 from openai_compatible_bridge.providers import jetbrains_oauth
 from openai_compatible_bridge.providers.jetbrains import JetBrainsChatClient
 from openai_compatible_bridge.providers.jetbrains_oauth import JetBrainsOAuthError, JetBrainsOAuthStore
+from openai_compatible_bridge.providers.vertex import VertexAPIError
 
 
 def make_store(tmp_path):
@@ -159,3 +160,64 @@ def test_explicit_static_token_takes_precedence(monkeypatch, tmp_path):
     client = JetBrainsChatClient(token="static")
     assert client.oauth_store is None
     assert asyncio.run(client._request_token()) == "static"
+
+
+def test_request_token_maps_refresh_failure_to_401_with_login_guidance():
+    class Store:
+        async def access_token(self):
+            raise JetBrainsOAuthError("OAuth 갱신이 실패했습니다.")
+
+    async def run():
+        client = JetBrainsChatClient(token="")
+        client.oauth_store = Store()
+        with pytest.raises(VertexAPIError) as caught:
+            await client._request_token()
+        await client.close()
+        return caught.value
+
+    error = asyncio.run(run())
+    assert getattr(error, "status_code") == 401
+    assert getattr(error, "code") == "provider_auth_error"
+    assert "Re-authenticate with: uv run python -m openai_compatible_bridge.jetbrains_login --output" in str(error)
+
+
+def test_stream_uses_resolved_config_api_key_without_oauth_store():
+    class Store:
+        called = False
+
+        async def access_token(self):
+            type(self).called = True
+            raise AssertionError("oauth store must not be called")
+
+    async def run():
+        client = JetBrainsChatClient(token="")
+        client.oauth_store = Store()
+        captured = []
+
+        async def handler(request):
+            captured.append(request.headers["authorization"])
+            return httpx.Response(
+                200,
+                text='data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}\n\n',
+            )
+
+        await client.http.aclose()
+        client.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        events = [
+            event async for event in client.stream_chat(
+                model="gpt-6.1-terra",
+                messages=[{"role": "user", "content": "hi"}],
+                resolved_config={
+                    "api_key": "per-model-key",
+                    "provider_model": "gpt-6.1-terra",
+                    "protocol": "openai_responses",
+                },
+            )
+        ]
+        await client.close()
+        assert captured == ["Bearer per-model-key"]
+        assert events[-1]["finish_reason"] == "stop"
+        assert Store.called is False
+        assert client.token == ""
+
+    asyncio.run(run())

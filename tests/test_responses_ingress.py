@@ -484,3 +484,269 @@ def test_stream_emits_reasoning_item_before_text() -> None:
     history = state.assistant_turn_message()
     assert history["thinking_blocks"][0]["type"] == "reasoning_item"
     assert history["thinking_blocks"][0]["id"] == "rs_1"
+
+
+def test_additional_tools_hoist_bare_names_descriptions_and_merge_with_tools() -> None:
+    params = parse_responses_chat_params(
+        {
+            "model": "jetbrains:gpt-6.1-terra",
+            "input": [
+                {
+                    "type": "additional_tools",
+                    "tools": [
+                        {
+                            "name": "multi_agent",
+                            "tools": [
+                                {
+                                    "type": "function",
+                                    "name": "exec",
+                                    "description": "Execute a command.",
+                                    "parameters": {"type": "object", "properties": {}},
+                                },
+                                {
+                                    "type": "function",
+                                    "name": "spawn_agent",
+                                    "description": "Spawn a worker.",
+                                    "parameters": {"type": "object", "properties": {}},
+                                },
+                            ],
+                        }
+                    ],
+                },
+                {"type": "message", "role": "user", "content": "run the task"},
+            ],
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "read_file",
+                    "description": "Read a file.",
+                    "parameters": {"type": "object", "properties": {}},
+                }
+            ],
+        }
+    )
+
+    names = [tool["function"]["name"] for tool in params["tools"]]
+    assert names == ["read_file", "exec", "spawn_agent"]
+    assert params["tools"][1]["function"]["description"] == (
+        "[Tool name to call: exec] Execute a command. (Part of the multi_agent tool group.)"
+    )
+    assert params["tools"][2]["function"]["description"] == (
+        "[Tool name to call: spawn_agent] Spawn a worker. (Part of the multi_agent tool group.)"
+    )
+
+
+def test_additional_tools_empty_namespace_omits_group_suffix() -> None:
+    params = parse_responses_chat_params(
+        {
+            "model": "jetbrains:gpt-6.1-terra",
+            "input": [
+                {
+                    "type": "additional_tools",
+                    "tools": [
+                        {
+                            "name": "",
+                            "tools": [
+                                {"type": "function", "name": "exec", "description": "Run."}
+                            ],
+                        }
+                    ],
+                },
+                "go",
+            ],
+        }
+    )
+
+    exec_tool = params["tools"][0]["function"]
+    assert exec_tool["description"] == "[Tool name to call: exec] Run."
+
+
+def test_additional_tools_invalid_entries_are_dropped_and_logged_without_pii(caplog) -> None:
+    import logging
+
+    with caplog.at_level(logging.WARNING, logger="openai_compatible_bridge.responses_ingress"):
+        params = parse_responses_chat_params(
+            {
+                "model": "jetbrains:gpt-6.1-terra",
+                "input": [
+                    {
+                        "type": "additional_tools",
+                        "tools": [
+                            "not-a-namespace",
+                            {
+                                "name": "tools_ns",
+                                "tools": [
+                                    "not-a-tool",
+                                    {"type": "function", "name": "", "description": "empty secret"},
+                                    {"type": "function", "name": "foo.bar", "description": "dotted secret"},
+                                    {"type": "function", "name": "bad name", "description": "space secret"},
+                                    {"type": "function", "name": "ns/tool", "description": "slash secret"},
+                                    {"type": "function", "name": "exec", "description": "valid secret description"},
+                                ],
+                            },
+                        ],
+                    },
+                    "go",
+                ],
+            }
+        )
+
+    assert [tool["function"]["name"] for tool in params["tools"]] == ["exec"]
+    hoist_records = [
+        json.loads(record.getMessage())
+        for record in caplog.records
+        if record.getMessage().startswith("{") and "responses_additional_tools_hoisted" in record.getMessage()
+    ]
+    assert hoist_records
+    payload = hoist_records[-1]
+    assert payload["event"] == "responses_additional_tools_hoisted"
+    assert payload["hoisted_count"] == 1
+    assert payload["dropped_count"] == 6
+    assert payload["namespaces"] == ["tools_ns"]
+    assert payload["hoisted_tools"] == ["exec"]
+    reasons = [entry["reason"] for entry in payload["dropped"]]
+    assert reasons == ["invalid_namespace", "invalid_tool", "empty_name", "invalid_name", "invalid_name", "invalid_name"]
+    assert "secret" not in caplog.text
+    assert "foo.bar" not in caplog.text
+    assert "bad name" not in caplog.text
+    assert "ns/tool" not in caplog.text
+
+
+def test_additional_tools_duplicate_names_are_deduplicated(caplog) -> None:
+    import logging
+
+    with caplog.at_level(logging.WARNING, logger="openai_compatible_bridge.responses_ingress"):
+        params = parse_responses_chat_params(
+            {
+                "model": "jetbrains:gpt-6.1-terra",
+                "input": [
+                    {
+                        "type": "additional_tools",
+                        "tools": [
+                            {"name": "one", "tools": [{"type": "function", "name": "exec", "description": "first"}]},
+                            {"name": "two", "tools": [
+                                {"type": "function", "name": "exec", "description": "duplicate"},
+                                {"type": "function", "name": "read_file", "description": "top-level duplicate"},
+                            ]},
+                        ],
+                    },
+                    "go",
+                ],
+                "tools": [
+                    {"type": "function", "name": "read_file", "description": "top-level", "parameters": {"type": "object", "properties": {}}},
+                ],
+            }
+        )
+
+    names = [tool["function"]["name"] for tool in params["tools"]]
+    assert names == ["read_file", "exec"]
+    assert params["tools"][1]["function"]["description"] == "[Tool name to call: exec] first (Part of the one tool group.)"
+    dedup_records = [
+        json.loads(record.getMessage())
+        for record in caplog.records
+        if "responses_additional_tools_deduplicated" in record.getMessage()
+    ]
+    assert dedup_records[-1]["dropped_count"] == 2
+    assert dedup_records[-1]["dropped"] == [
+        {"reason": "duplicate_name", "tool": "exec"},
+        {"reason": "duplicate_name", "tool": "read_file"},
+    ]
+
+
+def test_additional_tools_duplicate_custom_shadowed_by_top_level_is_not_custom() -> None:
+    params = parse_responses_chat_params(
+        {
+            "model": "jetbrains:gpt-6.1-terra",
+            "input": [
+                {
+                    "type": "additional_tools",
+                    "tools": [
+                        {"name": "agent", "tools": [{"type": "custom", "name": "apply_patch", "description": "patch"}]}
+                    ],
+                },
+                "go",
+            ],
+            "tools": [
+                {"type": "function", "name": "apply_patch", "description": "ordinary function", "parameters": {"type": "object", "properties": {}}}
+            ],
+        }
+    )
+
+    assert [tool["function"]["name"] for tool in params["tools"]] == ["apply_patch"]
+    assert "apply_patch" not in params["custom_tool_names"]
+
+
+def test_additional_tools_custom_tools_are_tracked() -> None:
+    params = parse_responses_chat_params(
+        {
+            "model": "jetbrains:gpt-6.1-terra",
+            "input": [
+                {
+                    "type": "additional_tools",
+                    "tools": [
+                        {"name": "patching", "tools": [{"type": "custom", "name": "apply_patch", "description": "patch files"}]}
+                    ],
+                },
+                "go",
+            ],
+        }
+    )
+
+    assert params["custom_tool_names"] == {"apply_patch"}
+    assert params["tools"][0]["function"]["name"] == "apply_patch"
+    assert params["tools"][0]["function"]["parameters"]["required"] == ["input"]
+    assert params["tools"][0]["function"]["description"].startswith("[Tool name to call: apply_patch] ")
+
+
+def test_message_item_id_is_allowed_on_user_assistant_and_developer_messages() -> None:
+    params = parse_responses_chat_params(
+        {
+            "model": "jetbrains:gpt-6.1-terra",
+            "input": [
+                {"type": "message", "id": "msg_dev", "role": "developer", "content": "rules"},
+                {"type": "message", "id": "msg_user", "role": "user", "content": "hello"},
+                {"type": "message", "id": "msg_assistant", "role": "assistant", "content": "hi"},
+                {"type": "message", "role": "user", "content": "next"},
+            ],
+        }
+    )
+
+    assert params["messages"] == [
+        {"role": "developer", "content": "rules"},
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "hi"},
+        {"role": "user", "content": "next"},
+    ]
+
+
+def test_late_reasoning_after_open_message_closes_message_without_output_index_collision() -> None:
+    state = ResponsesStreamState(response_id="resp_late_reasoning", model="jetbrains:gpt-6.1-terra")
+    chunks = state.on_event({"delta_text": "partial", "finish_reason": None, "usage": None})
+    chunks.extend(
+        state.on_event(
+            {
+                "delta_text": "",
+                "reasoning_items": [{"id": "rs_late", "encrypted_content": "enc_late", "summary": []}],
+                "finish_reason": None,
+                "usage": None,
+            }
+        )
+    )
+    chunks.extend(state.finalize())
+
+    frames = _parse_sse_frames(chunks)
+    item_events = [
+        payload for name, payload in frames
+        if name in {"response.output_item.added", "response.output_item.done"}
+    ]
+    message_indexes = [event["output_index"] for event in item_events if event["item"]["type"] == "message"]
+    reasoning_indexes = [event["output_index"] for event in item_events if event["item"]["type"] == "reasoning"]
+    assert set(message_indexes) == {0}
+    assert set(reasoning_indexes) == {1}
+    reasoning_added = next(
+        payload for name, payload in frames
+        if name == "response.output_item.added" and payload["item"]["type"] == "reasoning"
+    )
+    assert reasoning_added["output_index"] == 1
+    completed = frames[-1][1]["response"]
+    assert [item["type"] for item in completed["output"]] == ["message", "reasoning"]

@@ -270,3 +270,203 @@ def test_codex_to_claude_apply_patch_custom_tool_and_previous_response_id() -> N
             assert bad_effort.json()["error"]["code"] == "unsupported_parameter"
     finally:
         asyncio.run(jb.close())
+
+
+def _mocked_jetbrains(handler):
+    jb = JetBrainsChatClient(base_url="https://grazie.test", token="jb-token")
+    asyncio.run(jb.http.aclose())
+    jb.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    return jb
+
+
+def _sse_data(payload: dict) -> str:
+    return f"data: {json.dumps(payload, separators=(',', ':'))}\n\n"
+
+
+def test_responses_stream_upstream_http_400_is_json_error_not_sse() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={"error": {"message": "maximum context length exceeded", "code": "context_length_exceeded"}},
+        )
+
+    jb = _mocked_jetbrains(handler)
+    app = _make_app(jb)
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                "/v1/responses",
+                json={"model": "jetbrains:gpt-6.1-terra", "input": "hello", "stream": True},
+            )
+        assert response.status_code == 400
+        assert response.headers["content-type"].startswith("application/json")
+        error = response.json()["error"]
+        assert error["message"] == "maximum context length exceeded"
+        assert error["code"] == "context_length_exceeded"
+        assert error["type"] == "invalid_request_error"
+    finally:
+        asyncio.run(jb.close())
+
+
+def test_responses_oauth_refresh_failure_is_401_for_stream_and_non_stream() -> None:
+    class FailingStore:
+        async def access_token(self):
+            from openai_compatible_bridge.providers.jetbrains_oauth import JetBrainsOAuthError
+
+            raise JetBrainsOAuthError("OAuth 갱신이 실패했습니다.")
+
+    jb = JetBrainsChatClient(base_url="https://grazie.test", token="")
+    jb.oauth_store = FailingStore()
+    app = _make_app(jb)
+    try:
+        with TestClient(app) as client:
+            for stream in (True, False):
+                response = client.post(
+                    "/v1/responses",
+                    json={"model": "jetbrains:gpt-6.1-terra", "input": "hello", "stream": stream},
+                )
+                assert response.status_code == 401
+                error = response.json()["error"]
+                assert error["type"] == "authentication_error"
+                assert error["code"] == "provider_auth_error"
+                assert "Re-authenticate with: uv run python -m openai_compatible_bridge.jetbrains_login --output" in error["message"]
+    finally:
+        asyncio.run(jb.close())
+
+
+def test_responses_multi_turn_stream_tool_output_and_reasoning_replay() -> None:
+    captured_bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode())
+        captured_bodies.append(body)
+        if len(captured_bodies) == 1:
+            upstream = "".join([
+                _sse_data({"type": "response.output_item.done", "output_index": 0, "item": {
+                    "id": "rs_turn1", "type": "reasoning", "status": "completed", "summary": [],
+                    "encrypted_content": "encrypted-turn-1",
+                }}),
+                _sse_data({"type": "response.output_item.added", "output_index": 1, "item": {
+                    "id": "fc_item_1", "type": "function_call", "call_id": "call_exec_1", "name": "exec",
+                }}),
+                _sse_data({"type": "response.function_call_arguments.delta", "output_index": 1,
+                           "item_id": "fc_item_1", "delta": "{\"cmd\":\"pytest\"}"}),
+                _sse_data({"type": "response.completed", "response": {
+                    "status": "completed",
+                    "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+                }}),
+            ])
+            return httpx.Response(200, text=upstream, headers={"content-type": "text/event-stream"})
+        upstream = "".join([
+            _sse_data({"type": "response.output_item.done", "output_index": 0, "item": {
+                "id": "rs_turn2", "type": "reasoning", "status": "completed", "summary": [],
+                "encrypted_content": "encrypted-turn-2",
+            }}),
+            _sse_data({"type": "response.output_text.delta", "delta": "Tests passed."}),
+            _sse_data({"type": "response.completed", "response": {
+                "status": "completed",
+                "usage": {"input_tokens": 18, "output_tokens": 7, "total_tokens": 25},
+            }}),
+        ])
+        return httpx.Response(200, text=upstream, headers={"content-type": "text/event-stream"})
+
+    state_cache = ConversationStateCache(maxsize=32, ttl_seconds=300)
+    jb = JetBrainsChatClient(base_url="https://grazie.test", token="jb-token", state_cache=state_cache)
+    asyncio.run(jb.http.aclose())
+    jb.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    app = _make_app(jb)
+    try:
+        with TestClient(app) as client:
+            app.state.conversation_state = state_cache
+            with client.stream(
+                "POST",
+                "/v1/responses",
+                json={"model": "jetbrains:gpt-6.1-terra", "input": "run tests", "stream": True},
+            ) as first:
+                assert first.status_code == 200
+                first_sse = first.read().decode()
+            first_frames = [json.loads(line[5:].strip()) for line in first_sse.splitlines() if line.startswith("data:")]
+            completed = next(frame["response"] for frame in first_frames if frame.get("type") == "response.completed")
+            assert any(item.get("type") == "function_call" and item.get("name") == "exec" for item in completed["output"])
+            assert any(item.get("type") == "reasoning" and item.get("encrypted_content") == "encrypted-turn-1" for item in completed["output"])
+
+            with client.stream(
+                "POST",
+                "/v1/responses",
+                json={
+                    "model": "jetbrains:gpt-6.1-terra",
+                    "previous_response_id": completed["id"],
+                    "input": [
+                        {"type": "function_call_output", "call_id": "call_exec_1", "output": "all green"},
+                        {"type": "message", "role": "user", "content": "report the result"},
+                    ],
+                    "stream": True,
+                },
+            ) as second:
+                assert second.status_code == 200
+                second_sse = second.read().decode()
+    finally:
+        asyncio.run(jb.close())
+
+    assert len(captured_bodies) == 2
+    replayed = captured_bodies[1]["input"]
+    assert any(
+        item.get("type") == "reasoning"
+        and item.get("id") == "rs_turn1"
+        and item.get("encrypted_content") == "encrypted-turn-1"
+        for item in replayed
+    )
+    assert any(
+        item.get("type") == "function_call"
+        and item.get("call_id") == "call_exec_1"
+        and item.get("name") == "exec"
+        for item in replayed
+    )
+    assert any(
+        item.get("type") == "function_call_output"
+        and item.get("call_id") == "call_exec_1"
+        and item.get("output") == "all green"
+        for item in replayed
+    )
+    second_frames = [json.loads(line[5:].strip()) for line in second_sse.splitlines() if line.startswith("data:")]
+    second_completed = next(frame["response"] for frame in second_frames if frame.get("type") == "response.completed")
+    message_item = next(item for item in second_completed["output"] if item.get("type") == "message")
+    assert message_item["content"][0]["text"] == "Tests passed."
+    assert any(item.get("type") == "reasoning" and item.get("encrypted_content") == "encrypted-turn-2" for item in second_completed["output"])
+
+
+def test_responses_base64_input_image_is_forwarded_to_grazie() -> None:
+    captured_bodies: list[dict] = []
+    image_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_bodies.append(json.loads(request.content.decode()))
+        return httpx.Response(200, json={
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "image received"}]}],
+            "usage": {"input_tokens": 20, "output_tokens": 3, "total_tokens": 23},
+        })
+
+    jb = _mocked_jetbrains(handler)
+    app = _make_app(jb)
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                "/v1/responses",
+                json={
+                    "model": "jetbrains:gpt-6.1-terra",
+                    "input": [{
+                        "type": "message",
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": "describe this"},
+                            {"type": "input_image", "image_url": image_url},
+                        ],
+                    }],
+                },
+            )
+        assert response.status_code == 200, response.text
+    finally:
+        asyncio.run(jb.close())
+
+    content = captured_bodies[0]["input"][0]["content"]
+    assert {"type": "input_image", "image_url": image_url} in content

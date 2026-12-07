@@ -1036,7 +1036,7 @@ async def healthz() -> JSONResponse:
 
 
 @app.get("/readyz")
-async def readyz(request: Request) -> JSONResponse:
+async def readyz(request: Request, probe: str | None = None) -> JSONResponse:
     accounting = _cost_accounting(request)
     if accounting is None:
         status = {"enabled": None, "database_available": False, "healthy": False}
@@ -1050,10 +1050,23 @@ async def readyz(request: Request) -> JSONResponse:
             embedding_metrics = limits.metrics()
         except Exception:
             embedding_metrics = None
+    content = {"status": "ok" if status["healthy"] else "unavailable", "cost_tracking": status,
+               "embeddings": embedding_metrics}
+    overall_healthy = bool(status["healthy"])
+    probes = [p.strip().lower() for p in (probe or "").split(",") if p.strip()]
+    if "jetbrains" in probes:
+        jb_client = getattr(request.app.state, "jetbrains_chat_client", None)
+        if jb_client is not None and hasattr(jb_client, "ping"):
+            jb_status = await jb_client.ping()
+        else:
+            jb_status = {"healthy": False, "configured": False, "auth_ready": False, "reachable": False,
+                         "status_code": None, "latency_ms": 0.0, "error": "JetBrains client unavailable."}
+        overall_healthy = overall_healthy and bool(jb_status["healthy"])
+        content["status"] = "ok" if overall_healthy else "unavailable"
+        content["jetbrains"] = jb_status
     return JSONResponse(
-        status_code=200 if status["healthy"] else 503,
-        content={"status": "ok" if status["healthy"] else "unavailable", "cost_tracking": status,
-                 "embeddings": embedding_metrics},
+        status_code=200 if overall_healthy else 503,
+        content=content,
         headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
     )
 
@@ -2233,7 +2246,7 @@ def _responses_generate_kwargs(
     return generate_kwargs
 
 
-def _responses_stream(
+async def _responses_stream(
     chat_client: Any,
     params: dict[str, Any],
     ctx: BudgetReservationContext,
@@ -2241,10 +2254,65 @@ def _responses_stream(
     resolved_config: dict[str, Any] | None,
     provider: str,
     state_cache: ConversationStateCache,
-) -> StreamingResponse:
+) -> StreamingResponse | JSONResponse:
     """OpenAI Responses SSE로 변환하는 StreamingResponse를 만든다."""
     response_id = new_response_id()
     ctx.is_stream = True
+
+    stream_kwargs = _responses_generate_kwargs(
+        params=params,
+        provider_model=provider_model,
+        resolved_config=resolved_config,
+        provider=provider,
+    )
+    if provider == "ollama":
+        stream_kwargs.pop("tools", None)
+        stream_kwargs.pop("tool_choice", None)
+        stream_kwargs["reasoning_effort"] = params.get("reasoning_effort")
+        stream_kwargs["reasoning"] = None
+
+    await ctx.__aenter__()
+    stream_iter = None
+    has_first = False
+    first_event: dict[str, Any] | None = None
+    try:
+        stream_iter = chat_client.stream_chat(**stream_kwargs).__aiter__()
+        first_event = await stream_iter.__anext__()
+        has_first = True
+    except StopAsyncIteration:
+        has_first = False
+    except (CostBudgetExceeded, CostConfigError, CostSubsystemUnhealthy) as exc:
+        await ctx.__aexit__(type(exc), exc, exc.__traceback__)
+        aclose = getattr(stream_iter, "aclose", None) if stream_iter is not None else None
+        if aclose is not None:
+            try:
+                await aclose()
+            except Exception:
+                pass
+        return _cost_tracking_error_response(exc)
+    except VertexAPIError as exc:
+        await ctx.__aexit__(type(exc), exc, exc.__traceback__)
+        aclose = getattr(stream_iter, "aclose", None) if stream_iter is not None else None
+        if aclose is not None:
+            try:
+                await aclose()
+            except Exception:
+                pass
+        return openai_error_response(
+            message=exc.message,
+            status_code=exc.status_code,
+            error_type=map_vertex_status_to_openai_type(exc.status_code),
+            code=exc.code,
+        )
+    except BaseException as exc:
+        await ctx.__aexit__(type(exc), exc, exc.__traceback__)
+        aclose = getattr(stream_iter, "aclose", None) if stream_iter is not None else None
+        if aclose is not None:
+            try:
+                await aclose()
+            except Exception:
+                pass
+        raise
 
     async def event_generator():
         state = ResponsesStreamState(
@@ -2253,30 +2321,27 @@ def _responses_stream(
             custom_tool_names=params.get("custom_tool_names"),
         )
         accumulated_text_parts: list[str] = []
+
+        def consume_event(event: dict[str, Any]) -> list[str]:
+            ctx.stream_saw_event = True
+            delta_text = event.get("delta_text", "") or ""
+            if delta_text:
+                accumulated_text_parts.append(delta_text)
+            usage = event.get("usage")
+            if isinstance(usage, dict):
+                ctx.actual_usage = _chat_usage_from_mapping(usage)
+            return state.on_event(event)
+
         try:
-            async with ctx:
-                stream_kwargs = _responses_generate_kwargs(
-                    params=params,
-                    provider_model=provider_model,
-                    resolved_config=resolved_config,
-                    provider=provider,
-                )
-                if provider == "ollama":
-                    stream_kwargs.pop("tools", None)
-                    stream_kwargs.pop("tool_choice", None)
-                    stream_kwargs["reasoning_effort"] = params.get("reasoning_effort")
-                    stream_kwargs["reasoning"] = None
-                async for event in chat_client.stream_chat(**stream_kwargs):
-                    ctx.stream_saw_event = True
-                    delta_text = event.get("delta_text", "") or ""
-                    if delta_text:
-                        accumulated_text_parts.append(delta_text)
-                    usage = event.get("usage")
-                    if isinstance(usage, dict):
-                        ctx.actual_usage = _chat_usage_from_mapping(usage)
-                    for chunk in state.on_event(event):
-                        yield chunk
+            if has_first and first_event is not None:
+                for chunk in consume_event(first_event):
+                    yield chunk
+            async for event in stream_iter:
+                for chunk in consume_event(event):
+                    yield chunk
+            await ctx.__aexit__(None, None, None)
         except (CostBudgetExceeded, CostConfigError, CostSubsystemUnhealthy) as exc:
+            await ctx.__aexit__(type(exc), exc, exc.__traceback__)
             error = _cost_tracking_error_response(exc)
             try:
                 payload_err = json.loads(error.body.decode())
@@ -2295,6 +2360,7 @@ def _responses_stream(
             )
             return
         except VertexAPIError as exc:
+            await ctx.__aexit__(type(exc), exc, exc.__traceback__)
             yield responses_sse_event(
                 "error",
                 {
@@ -2306,6 +2372,16 @@ def _responses_stream(
                 },
             )
             return
+        except Exception as exc:
+            await ctx.__aexit__(type(exc), exc, exc.__traceback__)
+            raise
+        finally:
+            aclose = getattr(stream_iter, "aclose", None)
+            if aclose is not None:
+                try:
+                    await aclose()
+                except Exception:
+                    pass
 
         prompt_tokens = sum(_estimate_text_tokens(m.get("content")) for m in params["messages"])
         for chunk in state.finalize(
@@ -2436,7 +2512,7 @@ async def create_responses(
         preflight_error = _preflight_reservation_now(ctx)
         if preflight_error is not None:
             return preflight_error
-        return _responses_stream(
+        return await _responses_stream(
             chat_client,
             params,
             ctx,
