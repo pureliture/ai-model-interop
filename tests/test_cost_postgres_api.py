@@ -338,8 +338,9 @@ def test_runtime_does_not_implicitly_create_schema(tmp_path, pg_dsn):
     assert not (tmp_path / "cost.db").exists()
 
 
-def test_independent_apps_serialize_each_http_attempt_at_exact_budget(tmp_path, pg_dsn):
+def test_independent_apps_serialize_each_http_attempt_at_exact_budget(tmp_path, pg_dsn, monkeypatch):
     apply_migrations(pg_dsn)
+    monkeypatch.setenv("COST_ADVISORY_LOCK_RETRY_SECONDS", "2")
     env = postgres_env(tmp_path, pg_dsn) | {"COST_SHORT_WINDOW_LIMIT_USD": "0.000003"}
     services = [build_async_cost_accounting(env) for _ in range(2)]
     for service in services:
@@ -365,7 +366,11 @@ def test_independent_apps_serialize_each_http_attempt_at_exact_budget(tmp_path, 
             assert sorted(result.status_code for result in results) == [200, 429, 429, 429]
             assert sum(provider.calls for provider in providers) == 1
     asyncio.run(run())
-    rows = PostgresCostRepository(pg_dsn).fetch_events()
+    inspector = PostgresCostRepository(pg_dsn)
+    try:
+        rows = inspector.fetch_events()
+    finally:
+        inspector.close()
     assert sum(row["status"] == "reserved" for row in rows) == 1
     assert sum(Decimal(row["estimated_cost_usd"]) for row in rows) == Decimal("0.000003")
 
