@@ -319,7 +319,15 @@ def responses_input_to_messages(
                         # upstream rejects names outside ^[a-zA-Z0-9_-]+$ and we
                         # cannot route a renamed tool back to codex's runtime.
                         continue
-                    extra_tools.append(sub)
+                    sub = dict(sub)
+                    # The client runtime routes tool calls by bare name within
+                    # its own namespace table; a prefixed or renamed call would
+                    # come back as "unsupported call". Make the exact callable
+                    # name unmissable in the description.
+                    desc = str(sub.get("description") or "")
+                    sub["description"] = f"[Tool name to call: {name}] " + desc
+                    if ns_name:
+                        sub["description"] += f" (Part of the {ns_name} tool group.)"
             saw_conversation_turn = True
             continue
         if item_type in (None, "message"):
