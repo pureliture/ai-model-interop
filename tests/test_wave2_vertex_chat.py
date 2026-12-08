@@ -130,7 +130,7 @@ def test_litellm_chat_providers_vertex_flag_parse_default_off_and_all(monkeypatc
     assert litellm_chat_provider_enabled("ollama") is False
 
     monkeypatch.setenv("LITELLM_CHAT_PROVIDERS", "all")
-    assert litellm_chat_providers() == frozenset({"openai_compatible", "ollama", "vertex"})
+    assert litellm_chat_providers() == frozenset({"openai_compatible", "ollama", "vertex", "foundry"})
 
     monkeypatch.setenv("LITELLM_CHAT_PROVIDERS", "off")
     assert litellm_chat_providers() == frozenset()
