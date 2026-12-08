@@ -1795,6 +1795,13 @@ async def create_chat_completions(
             upstream_client=chat_client,
             accounting=accounting,
         )
+    if provider == "foundry" and litellm_chat_provider_enabled("foundry"):
+        from openai_compatible_bridge.litellm_foundry import NativeFoundryChatClient
+
+        chat_client = NativeFoundryChatClient(
+            upstream_client=chat_client,
+            accounting=accounting,
+        )
 
     # 스트리밍 경로: StreamingResponse가 반환된 뒤 event_generator가 소비되므로
     # outer async with 가 generator 실행 전에 닫혀버린다.
