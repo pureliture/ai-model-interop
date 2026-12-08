@@ -36,6 +36,7 @@
     "JETBRAINS_AI_AUTH_MODE": {"type": "enum", "values": ["bearer", "jwt"], "case_insensitive": true},
     "JETBRAINS_AI_OAUTH_FILE": {"type": "secret"},
     "JETBRAINS_AI_HTTP_TIMEOUT_SECONDS": {"type": "number", "min": 0.01, "max": 3600},
+    "LITELLM_CODEX_JETBRAINS": {"type": "boolean"},
     "BRIDGE_NETWORK": {"type": "string"},
     "JUNIE_DISCOVERY_ENABLED": {"type": "boolean"},
     "JUNIE_DISCOVERY_COMMAND": {"type": "string"},
