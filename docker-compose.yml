@@ -39,6 +39,7 @@ services:
       # 컨테이너 안의 경로. 사용 시 별도의 전용 writable directory mount를 구성한다.
       JETBRAINS_AI_OAUTH_FILE: ${JETBRAINS_AI_OAUTH_FILE:-}
       JETBRAINS_AI_HTTP_TIMEOUT_SECONDS: ${JETBRAINS_AI_HTTP_TIMEOUT_SECONDS:-}
+      LITELLM_CODEX_JETBRAINS: ${LITELLM_CODEX_JETBRAINS:-false}
       # Junie와 해당 사용자 인증 환경이 컨테이너에 제공된 경우에만 사용한다.
       JUNIE_DISCOVERY_ENABLED: ${JUNIE_DISCOVERY_ENABLED:-false}
       JUNIE_DISCOVERY_COMMAND: ${JUNIE_DISCOVERY_COMMAND:-junie}

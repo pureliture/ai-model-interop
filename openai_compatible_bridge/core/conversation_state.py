@@ -60,6 +60,8 @@ class ConversationStateCache:
         *,
         messages: list[dict[str, Any]],
         custom_tool_names: set[str] | list[str] | None = None,
+        responses_items: list[Any] | None = None,
+        instructions: str | None = None,
     ) -> None:
         if not response_id or not isinstance(response_id, str):
             return
@@ -67,6 +69,10 @@ class ConversationStateCache:
             "messages": copy.deepcopy(messages),
             "custom_tool_names": set(custom_tool_names or ()),
         }
+        if responses_items is not None:
+            entry["responses_items"] = copy.deepcopy(responses_items)
+        if isinstance(instructions, str) and instructions:
+            entry["instructions"] = instructions
         with self._lock:
             self._responses[response_id] = entry
 
@@ -79,10 +85,15 @@ class ConversationStateCache:
             entry = self._responses.get(response_id)
             if entry is None:
                 return None
-            return {
+            result = {
                 "messages": copy.deepcopy(entry.get("messages", [])),
                 "custom_tool_names": set(entry.get("custom_tool_names") or ()),
             }
+            if "responses_items" in entry:
+                result["responses_items"] = copy.deepcopy(entry.get("responses_items"))
+            if isinstance(entry.get("instructions"), str):
+                result["instructions"] = entry["instructions"]
+            return result
 
     get_response_state = get_response
 

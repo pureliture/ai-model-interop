@@ -1,0 +1,116 @@
+{
+  "probe": "litellm-path-b-real-grazie-e2e",
+  "model": "gpt-6-luna",
+  "api_base_host": "ingrazzio-cloud-prod.labs.jb.gg",
+  "auth_mode": "bearer-oauth-store",
+  "token_redaction": "no token or Authorization value recorded",
+  "calls": [
+    {
+      "http_outcome": "success",
+      "status": "completed",
+      "model": "gpt-6-luna",
+      "output_item_types": [
+        "function_call"
+      ],
+      "items": [
+        {
+          "type": "function_call",
+          "name": "probe_tool",
+          "namespace_present": true,
+          "namespace": "probe_ns",
+          "arguments_preview": "{\"value\":\"ok\"}"
+        }
+      ],
+      "usage_keys": [
+        "input_tokens",
+        "input_tokens_details",
+        "output_tokens",
+        "output_tokens_details",
+        "total_tokens"
+      ],
+      "usage_totals": {
+        "input_tokens": 365,
+        "output_tokens": 20,
+        "total_tokens": 385
+      },
+      "label": "E1-nonstream-two-additional-tools-batches-namespace-custom-declared",
+      "elapsed_s": 1.46
+    },
+    {
+      "http_outcome": "success",
+      "status": "completed",
+      "model": "gpt-6-luna",
+      "output_item_types": [
+        "function_call"
+      ],
+      "items": [
+        {
+          "type": "function_call",
+          "name": "probe_tool",
+          "namespace_present": true,
+          "namespace": "probe_ns",
+          "arguments_preview": "{\"value\":\"ok\"}"
+        }
+      ],
+      "usage_keys": [
+        "input_tokens",
+        "input_tokens_details",
+        "output_tokens",
+        "output_tokens_details",
+        "total_tokens"
+      ],
+      "usage_totals": {
+        "input_tokens": 182,
+        "output_tokens": 20,
+        "total_tokens": 202
+      },
+      "sse_event_types": [
+        "response.created",
+        "response.in_progress",
+        "response.output_item.added",
+        "response.function_call_arguments.delta",
+        "response.function_call_arguments.delta",
+        "response.function_call_arguments.delta",
+        "response.function_call_arguments.delta",
+        "response.function_call_arguments.delta",
+        "response.function_call_arguments.done",
+        "response.output_item.done",
+        "response.completed"
+      ],
+      "terminal_event_present": true,
+      "label": "E2-stream-single-additional-tools-batch-namespace",
+      "elapsed_s": 1.23
+    },
+    {
+      "http_outcome": "success",
+      "status": "completed",
+      "model": "gpt-6-luna",
+      "output_item_types": [
+        "custom_tool_call"
+      ],
+      "items": [
+        {
+          "type": "custom_tool_call",
+          "name": "apply_patch",
+          "namespace_present": false,
+          "namespace": null,
+          "arguments_preview": "*** Begin Patch\n*** End Patch\n"
+        }
+      ],
+      "usage_keys": [
+        "input_tokens",
+        "input_tokens_details",
+        "output_tokens",
+        "output_tokens_details",
+        "total_tokens"
+      ],
+      "usage_totals": {
+        "input_tokens": 96,
+        "output_tokens": 19,
+        "total_tokens": 115
+      },
+      "label": "E3-nonstream-custom-tool-call",
+      "elapsed_s": 1.11
+    }
+  ]
+}

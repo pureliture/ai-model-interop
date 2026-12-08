@@ -20,8 +20,8 @@ import re
 import httpx
 import time
 import uuid
-from contextlib import asynccontextmanager
-from typing import Any, Literal
+from contextlib import asynccontextmanager, suppress
+from typing import Any, AsyncGenerator, Literal
 
 from fastapi import FastAPI, Header, Request
 from fastapi.exceptions import RequestValidationError
@@ -53,6 +53,7 @@ from openai_compatible_bridge.responses_ingress import (
     responses_sse_event,
 )
 from openai_compatible_bridge.core.async_cost import AsyncCostAccounting, build_async_cost_accounting
+from openai_compatible_bridge.core.features import litellm_codex_jetbrains_enabled
 from openai_compatible_bridge.core.conversation_state import (
     ConversationStateCache,
     get_default_conversation_state_cache,
@@ -68,6 +69,7 @@ from openai_compatible_bridge.core.cost_tracking import (
 )
 from openai_compatible_bridge.providers.foundry import FoundryChatClient
 from openai_compatible_bridge.providers.jetbrains import (
+    JETBRAINS_OPENAI_PROTOCOL,
     JetBrainsChatClient,
     infer_jetbrains_protocol,
     validate_jetbrains_parameters,
@@ -2404,6 +2406,169 @@ async def _responses_stream(
     )
 
 
+class _NativeResponsesStreamingResponse(StreamingResponse):
+    def __init__(self, content: Any, *, iterator: AsyncGenerator[bytes, None], **kwargs: Any) -> None:
+        super().__init__(content, **kwargs)
+        self._iterator = iterator
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with suppress(Exception):
+                await self._iterator.aclose()
+
+
+async def _litellm_native_responses_response(
+    request: Request,
+    raw_payload: dict[str, Any],
+    *,
+    resolved_config: dict[str, Any] | None,
+    provider_model: str,
+    state_cache: ConversationStateCache,
+) -> JSONResponse | StreamingResponse | dict[str, Any]:
+    """Responses ingress branch for LiteLLM native JetBrains OpenAI passthrough."""
+    from openai_compatible_bridge.litellm_responses import (
+        iter_native_responses_sse,
+        native_forecast_usage,
+        prepare_native_responses_request,
+        run_native_responses,
+    )
+
+    try:
+        prepared = prepare_native_responses_request(raw_payload, state_cache=state_cache)
+    except ResponsesBadRequest as exc:
+        return openai_error_response(
+            message=exc.message,
+            status_code=400,
+            error_type="invalid_request_error",
+            code=exc.code,
+            param=exc.param,
+        )
+    except VertexAPIError as exc:
+        return openai_error_response(
+            message=exc.message,
+            status_code=exc.status_code,
+            error_type=map_vertex_status_to_openai_type(exc.status_code),
+            code=exc.code,
+            param=exc.stage,
+        )
+
+    if prepared.response_format is not None:
+        rf_type = prepared.response_format.get("type")
+        if rf_type not in SUPPORTED_RESPONSE_FORMAT_TYPES:
+            return openai_error_response(
+                message=f"Unsupported response_format.type: {rf_type!r}. "
+                        f"Allowed: {sorted(SUPPORTED_RESPONSE_FORMAT_TYPES)}",
+                status_code=400,
+                error_type="invalid_request_error",
+                code="invalid_request",
+                param="text.format",
+            )
+
+    try:
+        validate_jetbrains_parameters(
+            JETBRAINS_OPENAI_PROTOCOL,
+            reasoning_effort=prepared.reasoning_effort,
+            parallel_tool_calls=raw_payload.get("parallel_tool_calls"),
+            response_format=prepared.response_format,
+        )
+    except VertexAPIError as exc:
+        return openai_error_response(
+            message=exc.message,
+            status_code=exc.status_code,
+            error_type=map_vertex_status_to_openai_type(exc.status_code),
+            code=exc.code,
+            param=exc.stage,
+        )
+
+    chat_client = _select_chat_client(request, "jetbrains")
+    accounting = _cost_accounting(request) or DisabledCostAccounting()
+    forecast_usage = native_forecast_usage(prepared)
+
+    if prepared.stream:
+        ctx = accounting.reservation(
+            endpoint="chat",
+            model=prepared.model,
+            forecast_usage=forecast_usage,
+            provider="jetbrains",
+        )
+        iterator = iter_native_responses_sse(
+            prepared=prepared,
+            chat_client=chat_client,
+            resolved_config=resolved_config,
+            provider_model=provider_model,
+            accounting=accounting,
+            state_cache=state_cache,
+        )
+        try:
+            async with ctx:
+                first = await anext(iterator, None)
+        except (CostBudgetExceeded, CostConfigError, CostSubsystemUnhealthy) as exc:
+            return _cost_tracking_error_response(exc)
+        except VertexAPIError as exc:
+            return openai_error_response(
+                message=exc.message,
+                status_code=exc.status_code,
+                error_type=map_vertex_status_to_openai_type(exc.status_code),
+                code=exc.code,
+            )
+        except BaseException:
+            with suppress(Exception):
+                await iterator.aclose()
+            raise
+        if first is None:
+            return openai_error_response(
+                message="JetBrains returned an empty response stream.",
+                status_code=502,
+                error_type="api_error",
+                code="bad_gateway",
+            )
+
+        async def event_generator():
+            yield first
+            try:
+                async for chunk in iterator:
+                    yield chunk
+            except VertexAPIError as exc:
+                yield responses_sse_event("error", {"error": {
+                    "type": map_vertex_status_to_openai_type(exc.status_code),
+                    "message": exc.message,
+                    "code": exc.code,
+                }})
+
+        return _NativeResponsesStreamingResponse(
+            event_generator(),
+            iterator=iterator,
+            media_type="text/event-stream",
+        )
+
+    try:
+        async with accounting.reservation(
+            endpoint="chat",
+            model=prepared.model,
+            forecast_usage=forecast_usage,
+            provider="jetbrains",
+        ):
+            return await run_native_responses(
+                prepared=prepared,
+                chat_client=chat_client,
+                resolved_config=resolved_config,
+                provider_model=provider_model,
+                accounting=accounting,
+                state_cache=state_cache,
+            )
+    except (CostBudgetExceeded, CostConfigError, CostSubsystemUnhealthy) as exc:
+        return _cost_tracking_error_response(exc)
+    except VertexAPIError as exc:
+        return openai_error_response(
+            message=exc.message,
+            status_code=exc.status_code,
+            error_type=map_vertex_status_to_openai_type(exc.status_code),
+            code=exc.code,
+        )
+
+
 @app.post("/v1/responses", response_model=None)
 async def create_responses(
     request: Request,
@@ -2435,6 +2600,30 @@ async def create_responses(
         )
 
     state_cache = getattr(request.app.state, "conversation_state", None) or get_default_conversation_state_cache()
+
+    if litellm_codex_jetbrains_enabled() and isinstance(raw_payload, dict):
+        native_model = raw_payload.get("model")
+        native_model_name = native_model.strip() if isinstance(native_model, str) else ""
+        static_native_cfg = _main_model_config(native_model_name) if native_model_name else None
+        if native_model_name and (
+            native_model_name.startswith(JETBRAINS_DYNAMIC_MODEL_PREFIX)
+            or (static_native_cfg or {}).get("provider") == "jetbrains"
+        ):
+            native_cfg, native_model_error = _resolve_chat_model(native_model_name)
+            if native_model_error is not None:
+                return native_model_error
+            if (native_cfg or {}).get("provider") == "jetbrains":
+                native_provider_model = (native_cfg or {}).get("provider_model", native_model.strip())
+                native_protocol = (native_cfg or {}).get("protocol") or infer_jetbrains_protocol(native_provider_model)
+                if native_protocol == JETBRAINS_OPENAI_PROTOCOL:
+                    return await _litellm_native_responses_response(
+                        request,
+                        raw_payload,
+                        resolved_config=native_cfg,
+                        provider_model=native_provider_model,
+                        state_cache=state_cache,
+                    )
+
     try:
         params = parse_responses_chat_params(raw_payload, state_cache=state_cache)
     except ResponsesBadRequest as exc:
