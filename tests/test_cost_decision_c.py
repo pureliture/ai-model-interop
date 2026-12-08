@@ -147,15 +147,16 @@ def test_invalid_billing_json_does_not_reclassify_jetbrains_as_unknown(tmp_path)
     asyncio.run(run())
 
 
-def test_explicit_metered_operator_classification_is_preserved_for_existing_contract(tmp_path) -> None:
+def test_explicit_metered_operator_classification_cannot_reclassify_jetbrains(tmp_path) -> None:
     billing = {"jetbrains": "metered", "vertex": "metered"}
     accounting = build_async_cost_accounting(cost_env(tmp_path) | {
         "COST_PROVIDER_BILLING_JSON": json.dumps(billing),
     })
     try:
         assert isinstance(accounting, AsyncCostAccounting)
-        assert accounting.billing["jetbrains"] == "metered"
+        assert accounting.billing["jetbrains"] == "subscription"
         assert accounting.gate is not None
-        assert "jetbrains" in accounting.gate.config.tracked_providers
+        assert "jetbrains" not in accounting.gate.config.tracked_providers
+        assert "vertex" in accounting.gate.config.tracked_providers
     finally:
         asyncio.run(accounting.aclose())
