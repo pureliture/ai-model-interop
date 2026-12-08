@@ -35,8 +35,9 @@ _CHAT_PROVIDER_ALIASES = {
     "openai_compat": "openai_compatible",
     "openai_compatible": "openai_compatible",
     "ollama": "ollama",
+    "vertex": "vertex",
 }
-_IMPLEMENTED_LITELLM_CHAT_PROVIDERS = frozenset({"openai_compatible", "ollama"})
+_IMPLEMENTED_LITELLM_CHAT_PROVIDERS = frozenset({"openai_compatible", "ollama", "vertex"})
 _FLAG_FALSE_VALUES = {"0", "false", "no", "off"}
 
 

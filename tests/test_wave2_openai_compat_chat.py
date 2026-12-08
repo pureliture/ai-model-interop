@@ -115,18 +115,19 @@ def test_litellm_chat_providers_csv_alias_and_all_precedence(monkeypatch) -> Non
     assert litellm_chat_provider_enabled("openai_compatible") is True
     assert litellm_chat_provider_enabled("ollama") is False
 
-    monkeypatch.setenv("LITELLM_CHAT_PROVIDERS", "ollama,openai_compatible,vertex")
+    monkeypatch.setenv("LITELLM_CHAT_PROVIDERS", "ollama,openai_compatible,jetbrains")
     assert litellm_chat_providers() == frozenset({"openai_compatible", "ollama"})
     assert litellm_chat_provider_enabled("ollama") is True
-    assert litellm_chat_provider_enabled("vertex") is False
+    assert litellm_chat_provider_enabled("jetbrains") is False
 
     monkeypatch.setenv("LITELLM_CHAT_PROVIDERS", "all")
-    assert litellm_chat_providers() == frozenset({"openai_compatible", "ollama"})
+    assert litellm_chat_providers() == frozenset({"openai_compatible", "ollama", "vertex"})
     assert litellm_chat_provider_enabled("openai_compat") is True
     assert litellm_chat_provider_enabled("ollama") is True
+    assert litellm_chat_provider_enabled("vertex") is True
 
     monkeypatch.setenv("LITELLM_CHAT_PROVIDERS", "openai_compat,all")
-    assert litellm_chat_providers() == frozenset({"openai_compatible", "ollama"})
+    assert litellm_chat_providers() == frozenset({"openai_compatible", "ollama", "vertex"})
 
 
 def test_native_nonstream_wire_auth_headers_ssrf_boundary_usage_and_response(monkeypatch) -> None:
@@ -415,7 +416,7 @@ def test_flag_off_preserves_legacy_transport(monkeypatch) -> None:
 
 
 def test_other_provider_stays_on_legacy_route_when_flag_enabled(monkeypatch) -> None:
-    monkeypatch.setenv("LITELLM_CHAT_PROVIDERS", "all")
+    monkeypatch.setenv("LITELLM_CHAT_PROVIDERS", "openai_compatible")
     calls: list[dict] = []
 
     class LegacyVertexChat:
