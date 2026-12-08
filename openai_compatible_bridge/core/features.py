@@ -31,6 +31,18 @@ def litellm_native_messages_enabled() -> bool:
     return raw in {"1", "true", "yes", "on"}
 
 
+def litellm_bridge_responses_enabled() -> bool:
+    """Delegate non-native Responses ingress traffic to the LiteLLM chat bridge."""
+    raw = os.getenv("LITELLM_BRIDGE_RESPONSES", "0").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def litellm_bridge_messages_enabled() -> bool:
+    """Delegate non-Anthropic Messages ingress traffic to the LiteLLM chat bridge."""
+    raw = os.getenv("LITELLM_BRIDGE_MESSAGES", "0").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
 _CHAT_PROVIDER_ALIASES = {
     "openai_compat": "openai_compatible",
     "openai_compatible": "openai_compatible",

@@ -576,6 +576,30 @@ def restore_litellm_response_tool_items(response: Any, prepared: PreparedToolPar
     restored_response = copy.deepcopy(response)
     for item in _iter_output_items(restored_response):
         _restore_item_in_place(item, prepared)
+    output_items = _get_field(restored_response, "output")
+    if isinstance(output_items, list):
+        has_tool_item = any(
+            _get_field(item, "type") in {"function_call", "custom_tool_call"} for item in output_items
+        )
+        if has_tool_item:
+            filtered_items = []
+            for item in output_items:
+                if _get_field(item, "type") != "message":
+                    filtered_items.append(item)
+                    continue
+                content = _get_field(item, "content")
+                text = ""
+                if isinstance(content, str):
+                    text = content
+                elif isinstance(content, list):
+                    text = "".join(
+                        str(_get_field(block, "text") or "")
+                        for block in content
+                        if isinstance(block, (dict, object))
+                    )
+                if text:
+                    filtered_items.append(item)
+            _set_field(restored_response, "output", filtered_items)
     if _get_field(restored_response, "tools") is not None:
         _set_field(restored_response, "tools", [_copy_jsonish(tool) for tool in prepared.public_tools])
     if prepared.has_public_tool_choice and _get_field(restored_response, "tool_choice") is not None:
@@ -657,6 +681,46 @@ def _gemini_transport_messages(messages: list[dict[str, Any]]) -> list[dict[str,
     return copied
 
 
+async def run_prepared_litellm_tool_parity_response(
+    result: ToolParityChatRequest,
+    *,
+    model: str | None = None,
+    custom_llm_provider: str | None = None,
+    stream: bool = False,
+    previous_response_client_ids: tuple[str, ...] = (),
+    completion_request_overrides: Mapping[str, Any] | None = None,
+    **completion_kwargs: Any,
+) -> Any:
+    """Execute an already validated parity request through LiteLLM.
+
+    ``completion_request_overrides`` is deliberately a transport-only overlay:
+    callers may substitute a dispatch model or provider-specific envelope after
+    the exact legacy chat contract has been fixed, without letting LiteLLM
+    re-normalize messages, tools, or scalar parameters.
+    """
+    completion_request = _copy_jsonish(result.chat_request)
+    completion_model = str(completion_request.get("model") or model or "")
+    if _route_uses_gemini(completion_model, custom_llm_provider) and isinstance(completion_request.get("messages"), list):
+        completion_request["messages"] = _gemini_transport_messages(completion_request["messages"])
+    if completion_request_overrides:
+        completion_request.update(_copy_jsonish(dict(completion_request_overrides)))
+    if custom_llm_provider is not None:
+        completion_request["custom_llm_provider"] = custom_llm_provider
+    echoed_request = _copy_jsonish(result.prepared.responses_api_request)
+    echoed_request.pop("previous_response_id", None)
+
+    response = await LiteLLMCompletionTransformationHandler().async_response_api_handler(
+        previous_response_client_ids,
+        litellm_completion_request=completion_request,
+        request_input=result.prepared.input,
+        responses_api_request=echoed_request,
+        **completion_kwargs,
+    )
+    if stream:
+        return adapt_litellm_stream_events(response, result.prepared)
+    return restore_litellm_response_tool_items(response, result.prepared)
+
+
 async def run_litellm_tool_parity_response(
     payload: Mapping[str, Any],
     *,
@@ -665,6 +729,7 @@ async def run_litellm_tool_parity_response(
     custom_llm_provider: str | None = None,
     stream: bool = False,
     previous_response_client_ids: tuple[str, ...] = (),
+    completion_request_overrides: Mapping[str, Any] | None = None,
     **completion_kwargs: Any,
 ) -> Any:
     """Execute one Responses request through LiteLLM without losing bridge semantics.
@@ -684,25 +749,15 @@ async def run_litellm_tool_parity_response(
         custom_llm_provider=custom_llm_provider,
         stream=stream,
     )
-    completion_request = _copy_jsonish(result.chat_request)
-    completion_model = str(completion_request.get("model") or model or "")
-    if _route_uses_gemini(completion_model, custom_llm_provider) and isinstance(completion_request.get("messages"), list):
-        completion_request["messages"] = _gemini_transport_messages(completion_request["messages"])
-    if custom_llm_provider is not None:
-        completion_request["custom_llm_provider"] = custom_llm_provider
-    echoed_request = _copy_jsonish(result.prepared.responses_api_request)
-    echoed_request.pop("previous_response_id", None)
-
-    response = await LiteLLMCompletionTransformationHandler().async_response_api_handler(
-        previous_response_client_ids,
-        litellm_completion_request=completion_request,
-        request_input=result.prepared.input,
-        responses_api_request=echoed_request,
+    return await run_prepared_litellm_tool_parity_response(
+        result,
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        stream=stream,
+        previous_response_client_ids=previous_response_client_ids,
+        completion_request_overrides=completion_request_overrides,
         **completion_kwargs,
     )
-    if stream:
-        return adapt_litellm_stream_events(response, result.prepared)
-    return restore_litellm_response_tool_items(response, result.prepared)
 
 
 def _restore_terminal_response_event(event: Any, prepared: PreparedToolParityRequest) -> Any:
