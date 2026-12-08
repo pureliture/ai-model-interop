@@ -39,6 +39,17 @@ services:
       # 컨테이너 안의 경로. 사용 시 별도의 전용 writable directory mount를 구성한다.
       JETBRAINS_AI_OAUTH_FILE: ${JETBRAINS_AI_OAUTH_FILE:-}
       JETBRAINS_AI_HTTP_TIMEOUT_SECONDS: ${JETBRAINS_AI_HTTP_TIMEOUT_SECONDS:-}
+      # LiteLLM migration flags는 off/empty가 기본이다. 아래 값들은 기능을 켜지 않는다.
+      # Native Responses는 unset일 때만 legacy alias를 fallback으로 읽는다. Compose에서도
+      # nested default로 같은 precedence를 전달하며, 둘 다 unset이면 현재 기본값 false를 유지한다.
+      LITELLM_NATIVE_RESPONSES: ${LITELLM_NATIVE_RESPONSES-${LITELLM_CODEX_JETBRAINS:-false}}
+      LITELLM_NATIVE_MESSAGES: ${LITELLM_NATIVE_MESSAGES:-false}
+      # all은 openai_compatible,ollama,vertex,jetbrains만 확장한다. foundry는 mock-only이며 all 없이 직접 명시한 경우만 opt-in한다.
+      LITELLM_CHAT_PROVIDERS: ${LITELLM_CHAT_PROVIDERS:-}
+      # Wave 3 parity가 없는 route는 legacy fallback을 유지한다.
+      LITELLM_BRIDGE_RESPONSES: ${LITELLM_BRIDGE_RESPONSES:-false}
+      LITELLM_BRIDGE_MESSAGES: ${LITELLM_BRIDGE_MESSAGES:-false}
+      # legacy alias. LITELLM_NATIVE_RESPONSES가 unset일 때만 fallback 의미를 가진다.
       LITELLM_CODEX_JETBRAINS: ${LITELLM_CODEX_JETBRAINS:-false}
       # Junie와 해당 사용자 인증 환경이 컨테이너에 제공된 경우에만 사용한다.
       JUNIE_DISCOVERY_ENABLED: ${JUNIE_DISCOVERY_ENABLED:-false}
