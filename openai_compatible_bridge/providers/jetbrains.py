@@ -13,6 +13,7 @@ import json
 import os
 import copy
 import time
+from collections.abc import Mapping
 from typing import Any
 from urllib.parse import quote, urlsplit, urlunsplit
 
@@ -123,6 +124,17 @@ def _grazie_headers(
     if llm_model == "anthropic":
         headers["anthropic-version"] = "2023-06-01"
     return headers
+
+
+async def effective_jetbrains_token(chat_client: Any, resolved_config: Mapping[str, Any] | None) -> str:
+    cfg = resolved_config or {}
+    token = str(cfg.get("api_key") or getattr(chat_client, "token", "") or "").strip()
+    if token:
+        return token
+    request_token = getattr(chat_client, "_request_token", None)
+    if request_token is None:
+        raise VertexAPIError(503, "JETBRAINS_AI_TOKEN is not configured.", code="provider_config_error")
+    return await request_token()
 
 
 def _anthropic_thinking_blocks(message: dict[str, Any]) -> list[dict[str, Any]]:

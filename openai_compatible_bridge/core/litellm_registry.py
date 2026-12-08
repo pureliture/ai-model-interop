@@ -145,6 +145,49 @@ class LiteLLMModelRegistry:
             add_to_provider_model_sets=False,
         )
 
+    def ensure_capability_registered(
+        self,
+        *,
+        litellm_provider: str,
+        model: str,
+        metadata: Mapping[str, Any],
+        require_native_streaming: bool = False,
+    ) -> bool:
+        """upstream 실제 모델명에 대한 capability row를 idempotent하게 보강한다.
+
+        bridge dispatch model과 달리 이 row는 LiteLLM transformer가 wire model명 그대로
+        조회하는 key다. 기존 cost-map row가 있으면 가격/제한 metadata를 유지한 채
+        요청된 capability만 덧쓴다.
+        """
+        provider = litellm_provider.strip()
+        bare_model = model.strip()
+        prefix = f"{provider}/"
+        if bare_model.startswith(prefix):
+            bare_model = bare_model[len(prefix):]
+        if not provider or not bare_model:
+            raise ValueError("litellm_provider and model must be non-empty strings")
+        key = f"{provider}/{bare_model}"
+        desired = {**dict(metadata), "litellm_provider": provider}
+        with self._lock:
+            current = self._model_cost_accessor().get(key)
+            if current is not None and not isinstance(current, Mapping):
+                raise LiteLLMRegistryConflictError(f"LiteLLM model cost entry {key!r} is not a mapping")
+            if isinstance(current, Mapping) and current.get("litellm_provider") not in (None, provider):
+                raise LiteLLMRegistryConflictError(
+                    f"LiteLLM model cost entry {key!r} is owned by {current.get('litellm_provider')!r}"
+                )
+            merged = {**dict(current or {}), **desired}
+            native_ok = (
+                not require_native_streaming
+                or self._supports_native_streaming(bare_model, provider)
+            )
+            if _metadata_matches(current, desired) and native_ok:
+                self._managed[key] = (dict(merged), provider)
+                return False
+            self._write(key, merged, provider)
+            self._managed[key] = (dict(merged), provider)
+            return True
+
     def ensure_registered(self, registration: LiteLLMProviderRegistration) -> bool:
         key = registration.model_cost_key
         metadata = registration.model_cost_metadata()
@@ -249,6 +292,21 @@ def ensure_litellm_model_registered(registration: LiteLLMProviderRegistration) -
     return DEFAULT_LITELLM_MODEL_REGISTRY.ensure_registered(registration)
 
 
+def ensure_litellm_capability_model_registered(
+    *,
+    litellm_provider: str,
+    model: str,
+    metadata: Mapping[str, Any],
+    require_native_streaming: bool = False,
+) -> bool:
+    return DEFAULT_LITELLM_MODEL_REGISTRY.ensure_capability_registered(
+        litellm_provider=litellm_provider,
+        model=model,
+        metadata=metadata,
+        require_native_streaming=require_native_streaming,
+    )
+
+
 __all__ = [
     "DEFAULT_LITELLM_ENDPOINT_REGISTRY",
     "DEFAULT_LITELLM_MODEL_REGISTRY",
@@ -258,6 +316,7 @@ __all__ = [
     "LiteLLMProviderRegistration",
     "LiteLLMRegistryConflictError",
     "LiteLLMRequestContext",
+    "ensure_litellm_capability_model_registered",
     "ensure_litellm_model_registered",
     "get_litellm_provider_registration",
     "namespaced_dispatch_model",
