@@ -1,0 +1,95 @@
+{
+  "schema": "wave0-golden-wire-case/v1",
+  "case_id": "vertex-openapi-chat-completions",
+  "endpoint": "/v1/chat/completions",
+  "provider": "vertex",
+  "transport_target": "openapiChatCompletions",
+  "litellm_provider": "openai_like",
+  "baseline": "current mock/fixture behavior at origin/main cca0109d; no live upstream call",
+  "public_request": {
+    "model": "vertex-maas-model",
+    "messages": [
+      {
+        "role": "system",
+        "content": "be precise"
+      },
+      {
+        "role": "user",
+        "content": "hello"
+      }
+    ],
+    "max_tokens": 32,
+    "stream": false
+  },
+  "expected_upstream_request": {
+    "method": "POST",
+    "url_template": "/v1/projects/{project}/locations/{location}/endpoints/openapi/chat/completions",
+    "headers": {
+      "Authorization": "Bearer <redacted-google-adc-token>",
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "model": "vertex-maas-model",
+      "messages": [
+        {
+          "role": "system",
+          "content": "be precise"
+        },
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ],
+      "max_tokens": 32,
+      "stream": false
+    }
+  },
+  "upstream_response": {
+    "status": 200,
+    "body": {
+      "choices": [
+        {
+          "message": {
+            "role": "assistant",
+            "content": "ok"
+          },
+          "finish_reason": "stop"
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 8,
+        "completion_tokens": 2,
+        "total_tokens": 10
+      }
+    }
+  },
+  "error_contract": {
+    "upstream_example": {
+      "status": 400,
+      "type": "invalid_request_error",
+      "code": "invalid_request_error",
+      "param": "messages"
+    },
+    "pre_stream": "return JSON error in the ingress shape with the same public status/type/code/param contract; redact bearer/JWT/api keys from message and code",
+    "mid_stream": "not exercised by this case; covered by streaming cases",
+    "redaction": "token values must be redacted and must never appear in artifacts, logs, error message, or error code"
+  },
+  "usage_event": {
+    "upstream": "usage.prompt_tokens/completion_tokens/total_tokens; stream requires or synthesizes terminal usage according to provider",
+    "bridge_event": "response.completed usage input_tokens/output_tokens/total_tokens or chat.completion.chunk usage"
+  },
+  "cancellation_behavior": {
+    "client_disconnect": "request task cancellation closes the per-request client/connection and does not record success",
+    "upstream_cancel": "timeout/connect/read errors map to provider timeout/connection error contract",
+    "terminal_missing": "not applicable to non-streaming JSON",
+    "resource_cleanup": "response body is consumed or closed before client close; admission reservation is finalized once"
+  },
+  "stream": false,
+  "evidence": [
+    "tests/test_provider_conformance.py"
+  ],
+  "parity_status": "baseline_recorded; LiteLLM parity pending Wave 1/2/3 implementation",
+  "notes": [
+    "LiteLLM vertex provider does not generally support this MaaS endpoint; custom openai_like adapter required"
+  ]
+}

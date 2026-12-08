@@ -1,0 +1,35 @@
+{
+  "schema": "wave0-tool-contract/v1",
+  "generated_at": "2026-12-08T07:51:23.778148Z",
+  "bridge_baseline": {
+    "additional_tools": "input items are scanned/validated, hoisted into tool declarations for upstream conversion, and removed as conversation content",
+    "namespace": "logical namespace/name is bound to deterministic exposed upstream name; downstream response restores namespace/name from request-local inverse bindings",
+    "custom_tool": "custom tool payload uses input; upstream function-call arguments wrap it as {\"input\": <string>} in legacy chat conversion",
+    "collision": "same bare names across namespaces require deterministic exposed names and exact inverse mapping; ambiguous undeclared namespace replay is rejected"
+  },
+  "litellm_1_111_1": {
+    "additional_tools": "hoist_additional_tools removes additional_tools input items and appends/deduplicates top-level tools",
+    "namespace": "nested namespace tools are flattened as {namespace}__{tool}; response-side namespace restoration depends on LiteLLM internal map",
+    "custom_tool": "custom tool calls are converted to function arguments shaped as {\"content\": <string>} rather than bridge {\"input\": <string>}",
+    "risk": "model-visible names, tool_choice interpretation, streaming reassembly, namespace restoration, and additional_tools routing may differ"
+  },
+  "required_parity_cases": [
+    "function call",
+    "custom tool call",
+    "additional_tools hoist",
+    "namespace tool",
+    "tool_choice namespace",
+    "collision",
+    "ambiguous name",
+    "same bare name across namespaces",
+    "default/non-default namespace",
+    "streaming tool call reassembly",
+    "previous_response_id/item_reference state"
+  ],
+  "evidence": [
+    "openai_compatible_bridge/core/tool_bindings.py",
+    "openai_compatible_bridge/responses_ingress.py",
+    "litellm responses additional_tools.py and litellm_completion_transformation/transformation.py",
+    "tests/test_litellm_responses.py"
+  ]
+}

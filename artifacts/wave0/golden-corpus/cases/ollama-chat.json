@@ -1,0 +1,91 @@
+{
+  "schema": "wave0-golden-wire-case/v1",
+  "case_id": "ollama-chat",
+  "endpoint": "/v1/chat/completions",
+  "provider": "ollama",
+  "transport_target": "ollama_chat",
+  "litellm_provider": "ollama_chat",
+  "baseline": "current mock/fixture behavior at origin/main cca0109d; no live upstream call",
+  "public_request": {
+    "model": "ollama:qwen3-coder",
+    "messages": [
+      {
+        "role": "system",
+        "content": "be precise"
+      },
+      {
+        "role": "user",
+        "content": "hello"
+      }
+    ],
+    "stream": false,
+    "response_format": {
+      "type": "json_object"
+    },
+    "reasoning_effort": "high"
+  },
+  "expected_upstream_request": {
+    "method": "POST",
+    "url_path": "/api/chat",
+    "headers": {
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "model": "qwen3-coder",
+      "messages": [
+        {
+          "role": "system",
+          "content": "be precise"
+        },
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ],
+      "stream": false,
+      "format": "json",
+      "think": "high"
+    }
+  },
+  "upstream_response": {
+    "status": 200,
+    "body": {
+      "message": {
+        "role": "assistant",
+        "content": "{\"ok\":true}"
+      },
+      "done": true,
+      "prompt_eval_count": 8,
+      "eval_count": 2
+    }
+  },
+  "error_contract": {
+    "upstream_example": {
+      "status": 500,
+      "type": "api_error",
+      "code": "model_error",
+      "param": null
+    },
+    "pre_stream": "return JSON error in the ingress shape with the same public status/type/code/param contract; redact bearer/JWT/api keys from message and code",
+    "mid_stream": "emit the endpoint-specific SSE error event and terminate the stream; do not convert an already-started stream into a late JSON error",
+    "redaction": "token values must be redacted and must never appear in artifacts, logs, error message, or error code"
+  },
+  "usage_event": {
+    "upstream": "final JSON eval_count/prompt_eval_count or OpenAI-shaped usage after adaptation",
+    "bridge_event": "terminal usage event; repair attempts aggregate measured usage only"
+  },
+  "cancellation_behavior": {
+    "client_disconnect": "request task cancellation closes the per-request client/connection and does not record success",
+    "upstream_cancel": "timeout/connect/read errors map to provider timeout/connection error contract",
+    "terminal_missing": "not applicable to non-streaming JSON",
+    "resource_cleanup": "response body is consumed or closed before client close; admission reservation is finalized once"
+  },
+  "stream": false,
+  "evidence": [
+    "tests/test_ollama_chat.py"
+  ],
+  "parity_status": "baseline_recorded; LiteLLM parity pending Wave 1/2/3 implementation",
+  "notes": [
+    "structured-output repair, <think> stripping, empty-content 502, schema validation remain custom postprocessor"
+  ]
+}

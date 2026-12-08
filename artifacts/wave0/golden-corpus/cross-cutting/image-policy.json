@@ -1,0 +1,35 @@
+{
+  "schema": "wave0-image-policy/v1",
+  "generated_at": "2026-12-08T07:51:23.778148Z",
+  "limits": {
+    "max_images": 8,
+    "max_image_bytes": 10485760,
+    "max_total_bytes": 20971520,
+    "allowed_mime_types": [
+      "image/png",
+      "image/jpeg",
+      "image/webp",
+      "image/gif"
+    ]
+  },
+  "accept": "base64 data URL only; exact data is preserved into OpenAI image_url, Anthropic image.source, and Google inlineData transformations",
+  "reject": [
+    "remote http/https URL (SSRF)",
+    "non-base64 or empty data",
+    "unsupported MIME type",
+    "file_id",
+    "detail",
+    "image outside user role for provider transforms that cannot represent it",
+    "unsupported content block type"
+  ],
+  "jetbrains_image_models": {
+    "env": "JETBRAINS_AI_IMAGE_MODELS",
+    "current_gap": "used in main.py and README but missing from contracts/bridge-env-contract.json and .env.example",
+    "acceptance": "image-capable model resolution must appear in /v1/models metadata parity tests"
+  },
+  "evidence": [
+    "openai_compatible_bridge/core/images.py",
+    "tests/test_jetbrains_images.py",
+    "README.md image input documentation"
+  ]
+}

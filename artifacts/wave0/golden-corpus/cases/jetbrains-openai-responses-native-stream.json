@@ -1,0 +1,266 @@
+{
+  "schema": "wave0-golden-wire-case/v1",
+  "case_id": "jetbrains-openai-responses-native-stream",
+  "endpoint": "/v1/responses",
+  "provider": "jetbrains",
+  "transport_target": "openai_responses",
+  "litellm_provider": "openai_like",
+  "baseline": "current mock/fixture behavior at origin/main cca0109d; no live upstream call",
+  "public_request": {
+    "model": "jetbrains:gpt-6.1-terra",
+    "input": [
+      {
+        "type": "additional_tools",
+        "id": "batch-1",
+        "role": "developer",
+        "tools": [
+          {
+            "type": "namespace",
+            "name": "collaboration",
+            "tools": [
+              {
+                "type": "function",
+                "name": "spawn_agent",
+                "description": "spawn",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "task": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "task"
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "role": "user",
+        "content": "inspect the repo"
+      }
+    ],
+    "tools": [
+      {
+        "type": "namespace",
+        "name": "collaboration",
+        "tools": [
+          {
+            "type": "function",
+            "name": "spawn_agent",
+            "description": "spawn",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "task": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "task"
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "type": "custom",
+        "name": "apply_patch",
+        "description": "patch files"
+      }
+    ],
+    "stream": true
+  },
+  "expected_upstream_request": {
+    "method": "POST",
+    "url_path": "/v1/responses",
+    "headers": {
+      "Authorization": "Bearer <redacted>",
+      "Grazie-Agent": "<configured-grazie-agent>",
+      "X-LLM-Model": "openai",
+      "X-Keep-Path": "true",
+      "Content-Type": "application/json",
+      "X-Accept-EAP-License": "false"
+    },
+    "body": {
+      "model": "gpt-6.1-terra",
+      "input": [
+        {
+          "type": "additional_tools",
+          "id": "batch-1",
+          "role": "developer",
+          "tools": [
+            {
+              "type": "namespace",
+              "name": "collaboration",
+              "tools": [
+                {
+                  "type": "function",
+                  "name": "spawn_agent",
+                  "description": "spawn",
+                  "parameters": {
+                    "type": "object",
+                    "properties": {
+                      "task": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "task"
+                    ]
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "user",
+          "content": "inspect the repo"
+        }
+      ],
+      "tools": [
+        {
+          "type": "namespace",
+          "name": "collaboration",
+          "tools": [
+            {
+              "type": "function",
+              "name": "spawn_agent",
+              "description": "spawn",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "task": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "task"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "type": "custom",
+          "name": "apply_patch",
+          "description": "patch files"
+        }
+      ],
+      "stream": true,
+      "include": [
+        "reasoning.encrypted_content"
+      ]
+    }
+  },
+  "upstream_response": {
+    "status": 200,
+    "content_type": "text/event-stream",
+    "event_sequence": [
+      {
+        "event": "response.created",
+        "data": {
+          "type": "response.created",
+          "sequence_number": 1,
+          "response": {
+            "id": "resp_golden_jb_stream",
+            "status": "in_progress",
+            "output": []
+          }
+        }
+      },
+      {
+        "event": "response.output_item.added",
+        "data": {
+          "type": "response.output_item.added",
+          "sequence_number": 2,
+          "output_index": 0,
+          "item": {
+            "type": "function_call",
+            "name": "spawn_agent",
+            "namespace": "collaboration",
+            "call_id": "call_1",
+            "arguments": ""
+          }
+        }
+      },
+      {
+        "event": "response.function_call_arguments.delta",
+        "data": {
+          "type": "response.function_call_arguments.delta",
+          "sequence_number": 3,
+          "item_id": "call_1",
+          "delta": "{\"task\""
+        }
+      },
+      {
+        "event": "response.function_call_arguments.delta",
+        "data": {
+          "type": "response.function_call_arguments.delta",
+          "sequence_number": 4,
+          "item_id": "call_1",
+          "delta": ":\"inspect\"}"
+        }
+      },
+      {
+        "event": "response.completed",
+        "data": {
+          "type": "response.completed",
+          "sequence_number": 5,
+          "response": {
+            "id": "resp_golden_jb_stream",
+            "status": "completed",
+            "output": [
+              {
+                "type": "function_call",
+                "name": "spawn_agent",
+                "namespace": "collaboration",
+                "call_id": "call_1",
+                "arguments": "{\"task\":\"inspect\"}"
+              }
+            ],
+            "usage": {
+              "input_tokens": 12,
+              "output_tokens": 4,
+              "total_tokens": 16
+            }
+          }
+        }
+      }
+    ],
+    "wire_contract": "upstream SSE bytes pass through byte-for-byte; observer reads a copy only"
+  },
+  "error_contract": {
+    "upstream_example": {
+      "status": 400,
+      "type": "invalid_request_error",
+      "code": "context_length_exceeded",
+      "param": "input"
+    },
+    "pre_stream": "return JSON error in the ingress shape with the same public status/type/code/param contract; redact bearer/JWT/api keys from message and code",
+    "mid_stream": "emit the endpoint-specific SSE error event and terminate the stream; do not convert an already-started stream into a late JSON error",
+    "redaction": "token values must be redacted and must never appear in artifacts, logs, error message, or error code"
+  },
+  "usage_event": {
+    "upstream": "usage.input_tokens/output_tokens/total_tokens with optional details",
+    "bridge_event": "terminal response.completed/incomplete/failed response.usage; absent usage is not fabricated"
+  },
+  "cancellation_behavior": {
+    "client_disconnect": "bridge must stop consuming upstream, close the upstream response/stream, and record no successful terminal usage unless a valid terminal usage event was already observed",
+    "upstream_cancel": "transport cancellation/timeout maps to safe error without token leakage; partial SSE bytes are not retroactively treated as complete",
+    "terminal_missing": "stream ending without terminal event is incomplete/failed, never synthesized as completed",
+    "resource_cleanup": "per-request LiteLLM/custom HTTP handler and httpx response are closed exactly once; observer failure must not alter wire bytes"
+  },
+  "stream": true,
+  "evidence": [
+    "tests/test_litellm_responses.py::test_native_route_stream_is_byte_exact_and_continuation_replays_raw_items"
+  ],
+  "parity_status": "baseline_recorded; LiteLLM parity pending Wave 1/2/3 implementation",
+  "notes": []
+}

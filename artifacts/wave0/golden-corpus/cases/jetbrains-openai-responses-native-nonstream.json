@@ -1,0 +1,226 @@
+{
+  "schema": "wave0-golden-wire-case/v1",
+  "case_id": "jetbrains-openai-responses-native-nonstream",
+  "endpoint": "/v1/responses",
+  "provider": "jetbrains",
+  "transport_target": "openai_responses",
+  "litellm_provider": "openai_like",
+  "baseline": "current mock/fixture behavior at origin/main cca0109d; no live upstream call",
+  "public_request": {
+    "model": "jetbrains:gpt-6.1-terra",
+    "input": [
+      {
+        "type": "additional_tools",
+        "id": "batch-1",
+        "role": "developer",
+        "tools": [
+          {
+            "type": "namespace",
+            "name": "collaboration",
+            "tools": [
+              {
+                "type": "function",
+                "name": "spawn_agent",
+                "description": "spawn",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "task": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "task"
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "role": "user",
+        "content": "inspect the repo"
+      }
+    ],
+    "tools": [
+      {
+        "type": "namespace",
+        "name": "collaboration",
+        "tools": [
+          {
+            "type": "function",
+            "name": "spawn_agent",
+            "description": "spawn",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "task": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "task"
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "type": "custom",
+        "name": "apply_patch",
+        "description": "patch files"
+      }
+    ],
+    "include": [
+      "reasoning.encrypted_content"
+    ],
+    "store": false,
+    "stream": false
+  },
+  "expected_upstream_request": {
+    "method": "POST",
+    "url_path": "/v1/responses",
+    "headers": {
+      "Authorization": "Bearer <redacted>",
+      "Grazie-Agent": "<configured-grazie-agent>",
+      "X-LLM-Model": "openai",
+      "X-Keep-Path": "true",
+      "X-Accept-EAP-License": "false",
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "model": "gpt-6.1-terra",
+      "input": [
+        {
+          "type": "additional_tools",
+          "id": "batch-1",
+          "role": "developer",
+          "tools": [
+            {
+              "type": "namespace",
+              "name": "collaboration",
+              "tools": [
+                {
+                  "type": "function",
+                  "name": "spawn_agent",
+                  "description": "spawn",
+                  "parameters": {
+                    "type": "object",
+                    "properties": {
+                      "task": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "task"
+                    ]
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "message",
+          "role": "user",
+          "content": "inspect the repo"
+        }
+      ],
+      "tools": [
+        {
+          "type": "namespace",
+          "name": "collaboration",
+          "tools": [
+            {
+              "type": "function",
+              "name": "spawn_agent",
+              "description": "spawn",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "task": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "task"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "type": "custom",
+          "name": "apply_patch",
+          "description": "patch files"
+        }
+      ],
+      "include": [
+        "reasoning.encrypted_content"
+      ],
+      "store": false,
+      "stream": false
+    }
+  },
+  "upstream_response": {
+    "status": 200,
+    "body": {
+      "id": "resp_golden_jb_openai",
+      "object": "response",
+      "created_at": 123,
+      "status": "completed",
+      "model": "gpt-6.1-terra",
+      "output": [
+        {
+          "type": "function_call",
+          "name": "spawn_agent",
+          "namespace": "collaboration",
+          "call_id": "call_1",
+          "arguments": "{\"task\":\"inspect\"}"
+        },
+        {
+          "type": "custom_tool_call",
+          "name": "apply_patch",
+          "call_id": "call_2",
+          "input": "*** Begin Patch\n*** End Patch"
+        }
+      ],
+      "usage": {
+        "input_tokens": 100,
+        "output_tokens": 20,
+        "total_tokens": 120
+      }
+    }
+  },
+  "error_contract": {
+    "upstream_example": {
+      "status": 400,
+      "type": "invalid_request_error",
+      "code": "context_length_exceeded",
+      "param": "input"
+    },
+    "pre_stream": "return JSON error in the ingress shape with the same public status/type/code/param contract; redact bearer/JWT/api keys from message and code",
+    "mid_stream": "not exercised by this case; covered by streaming cases",
+    "redaction": "token values must be redacted and must never appear in artifacts, logs, error message, or error code"
+  },
+  "usage_event": {
+    "upstream": "usage.input_tokens/output_tokens/total_tokens with optional details",
+    "bridge_event": "terminal response.completed/incomplete/failed response.usage; absent usage is not fabricated"
+  },
+  "cancellation_behavior": {
+    "client_disconnect": "request task cancellation closes the per-request client/connection and does not record success",
+    "upstream_cancel": "timeout/connect/read errors map to provider timeout/connection error contract",
+    "terminal_missing": "not applicable to non-streaming JSON",
+    "resource_cleanup": "response body is consumed or closed before client close; admission reservation is finalized once"
+  },
+  "stream": false,
+  "evidence": [
+    "tests/test_litellm_responses.py::test_native_route_nonstream_passes_tools_namespace_custom_reasoning_and_future_fields"
+  ],
+  "parity_status": "baseline_recorded; LiteLLM parity pending Wave 1/2/3 implementation",
+  "notes": [
+    "native passthrough must not flatten namespace names or rewrite custom tool input to content"
+  ]
+}
