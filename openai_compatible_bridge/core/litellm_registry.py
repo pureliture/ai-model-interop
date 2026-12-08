@@ -58,6 +58,7 @@ class LiteLLMProviderRegistration:
     state_policy: str
     error_mapper: ErrorMapper
     litellm_mode: str = "responses"
+    supports_adaptive_thinking: bool | None = None
 
     def __post_init__(self) -> None:
         endpoints = tuple(self.supported_endpoints)
@@ -76,18 +77,23 @@ class LiteLLMProviderRegistration:
             raise ValueError("cost_classification must be metered, subscription, or nonbillable")
         if not isinstance(self.native_streaming, bool):
             raise ValueError("native_streaming must be a boolean")
+        if self.supports_adaptive_thinking is not None and not isinstance(self.supports_adaptive_thinking, bool):
+            raise ValueError("supports_adaptive_thinking must be a boolean or None")
 
     @property
     def model_cost_key(self) -> str:
         return f"{self.litellm_provider}/{self.dispatch_model}"
 
     def model_cost_metadata(self) -> dict[str, Any]:
-        return {
+        metadata: dict[str, Any] = {
             "litellm_provider": self.litellm_provider,
             "mode": self.litellm_mode,
             "supports_native_streaming": self.native_streaming,
             "supported_endpoints": list(self.supported_endpoints),
         }
+        if self.supports_adaptive_thinking is not None:
+            metadata["supports_adaptive_thinking"] = self.supports_adaptive_thinking
+        return metadata
 
 
 def namespaced_dispatch_model(bridge_provider: str, transport_target: str) -> str:

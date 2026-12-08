@@ -125,18 +125,18 @@ def test_jetbrains_bad_json_schema_fails_before_sse(monkeypatch, stream):
         assert not sent
 
 
-def test_incomplete_stream_settles_sqlite_actual_cost_for_metered_provider(tmp_path):
+def test_incomplete_jetbrains_stream_settles_sqlite_actual_cost(tmp_path):
     from openai_compatible_bridge.core.metered_http import MeteredHTTPClient
     async def run():
         config = CostTrackingConfig.from_env(cost_env(tmp_path))
         ledger = SQLiteCostRepository(config.ledger_path)
         ledger.initialize()
-        accounting = AsyncCostAccounting(config=config, ledger=ledger, pricing=PricingCatalog.from_config(config), billing={'vertex': 'metered'})
+        accounting = AsyncCostAccounting(config=config, ledger=ledger, pricing=PricingCatalog.from_config(config), billing={'jetbrains': 'metered'})
         wire = 'data: {"type":"response.incomplete","response":{"status":"incomplete","usage":{"input_tokens":100,"output_tokens":50}}}\n\ndata: [DONE]\n\n'
         client = JetBrainsChatClient(base_url='https://example.test', token='synthetic')
-        client.http = MeteredHTTPClient(httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, text=wire))), accounting, provider='vertex')
+        client.http = MeteredHTTPClient(httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, text=wire))), accounting, provider='jetbrains')
         try:
-            async with accounting.reservation(endpoint='chat', model='gemini-2.5-flash', forecast_usage=NormalizedUsage(prompt_tokens=1), provider='vertex'):
+            async with accounting.reservation(endpoint='chat', model='gemini-2.5-flash', forecast_usage=NormalizedUsage(prompt_tokens=1), provider='jetbrains'):
                 _ = [x async for x in client.stream_chat(model='m', messages=[{'role':'user','content':'hi'}], resolved_config={'protocol':'openai_responses'})]
             await accounting.flush()
             rows = ledger.fetch_events()

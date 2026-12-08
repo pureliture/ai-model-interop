@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+from decimal import Decimal
+
 import httpx
 import pytest
 from fastapi.testclient import TestClient
@@ -11,6 +13,7 @@ from fastapi.testclient import TestClient
 from openai_compatible_bridge.core.async_cost import AsyncCostAccounting
 from openai_compatible_bridge.core.conversation_state import ConversationStateCache
 from openai_compatible_bridge.core.cost_tracking import (
+    CostBudgetExceeded,
     CostTrackingConfig,
     NormalizedUsage,
     PricingCatalog,
@@ -395,7 +398,7 @@ def test_native_image_remote_url_rejected_before_send(monkeypatch) -> None:
     assert upstream_calls == 0
 
 
-def test_native_route_stream_bypasses_budget_gate_before_headers(monkeypatch, tmp_path) -> None:
+def test_native_route_stream_budget_rejection_before_headers(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("LITELLM_CODEX_JETBRAINS", "1")
     env = cost_env(tmp_path) | {"COST_SHORT_WINDOW_LIMIT_USD": "0.000001"}
     pricing = json.loads(env["COST_PRICING_JSON"])
@@ -413,17 +416,11 @@ def test_native_route_stream_bypasses_budget_gate_before_headers(monkeypatch, tm
         billing={"jetbrains": "metered"},
     )
     upstream_calls = 0
-    terminal = _response_payload([], response_id="resp_bypass_cost")
-    stream_body = _sse_event("response.completed", {"response": terminal}).encode()
 
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal upstream_calls
         upstream_calls += 1
-        return httpx.Response(
-            200,
-            content=stream_body,
-            headers={"content-type": "text/event-stream"},
-        )
+        return httpx.Response(200, json=_response_payload([]))
 
     jb = _native_jb(handler)
     app = _make_app(jb, accounting)
@@ -438,14 +435,14 @@ def test_native_route_stream_bypasses_budget_gate_before_headers(monkeypatch, tm
         asyncio.run(jb.close())
         asyncio.run(accounting.aclose())
 
-    assert response.status_code == 200
-    assert response.headers["content-type"].startswith("text/event-stream")
-    assert response.content == stream_body
-    assert upstream_calls == 1
+    assert response.status_code == 429
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.json()["error"]["code"] == "budget_exceeded"
+    assert upstream_calls == 0
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_native_cost_accounting_bypasses_actual_usage_recording(tmp_path, stream: bool) -> None:
+def test_native_cost_accounting_records_actual_usage(tmp_path, stream: bool) -> None:
     async def run() -> None:
         config = CostTrackingConfig.from_env(cost_env(tmp_path))
         ledger = SQLiteCostRepository(config.ledger_path)
@@ -511,14 +508,19 @@ def test_native_cost_accounting_bypasses_actual_usage_recording(tmp_path, stream
                     )
                     assert result["usage"]["total_tokens"] == 150
             await accounting.flush()
-            assert ledger.fetch_events() == []
+            rows = ledger.fetch_events()
+            assert len(rows) == 1
+            assert rows[0]["status"] == "finalized"
+            assert rows[0]["prompt_tokens"] == 100
+            assert rows[0]["completion_tokens"] == 50
+            assert Decimal(rows[0]["estimated_cost_usd"]) == Decimal("0.0002")
         finally:
             await accounting.aclose()
             ledger.close()
     asyncio.run(run())
 
 
-def test_native_cost_preflight_bypass_does_not_block_upstream_send(tmp_path) -> None:
+def test_native_cost_preflight_blocks_before_upstream_send(tmp_path) -> None:
     async def run() -> None:
         config = CostTrackingConfig.from_env(cost_env(tmp_path) | {"COST_SHORT_WINDOW_LIMIT_USD": "0.000001"})
         ledger = SQLiteCostRepository(config.ledger_path)
@@ -547,25 +549,23 @@ def test_native_cost_preflight_bypass_does_not_block_upstream_send(tmp_path) -> 
             state_cache=cache,
         )
         try:
-            async with accounting.reservation(
-                endpoint="chat",
-                model="gemini-2.5-flash",
-                forecast_usage=NormalizedUsage(prompt_tokens=1, completion_tokens=4096),
-                provider="jetbrains",
-            ):
-                result = await run_native_responses(
-                    prepared=prepared,
-                    chat_client=Client(),
-                    resolved_config={},
-                    provider_model="gpt-6.1-terra",
-                    accounting=accounting,
-                    state_cache=cache,
-                    _transport=httpx.MockTransport(handler),
-                )
-            assert result["id"] == "resp_native_1"
-            assert calls == 1
-            await accounting.flush()
-            assert ledger.fetch_events() == []
+            with pytest.raises(CostBudgetExceeded):
+                async with accounting.reservation(
+                    endpoint="chat",
+                    model="gemini-2.5-flash",
+                    forecast_usage=NormalizedUsage(prompt_tokens=1, completion_tokens=4096),
+                    provider="jetbrains",
+                ):
+                    await run_native_responses(
+                        prepared=prepared,
+                        chat_client=Client(),
+                        resolved_config={},
+                        provider_model="gpt-6.1-terra",
+                        accounting=accounting,
+                        state_cache=cache,
+                        _transport=httpx.MockTransport(handler),
+                    )
+            assert calls == 0
         finally:
             await accounting.aclose()
             ledger.close()

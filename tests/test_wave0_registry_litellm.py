@@ -102,6 +102,9 @@ def test_jetbrains_and_second_native_endpoint_registration_coexist() -> None:
     assert jetbrains.native_streaming is True
     assert foundry.native_streaming is True
     assert jetbrains.cost_classification == "subscription"
+    adaptive = replace(other, supports_adaptive_thinking=True)
+    assert adaptive.model_cost_metadata()["supports_adaptive_thinking"] is True
+    assert other.model_cost_metadata().get("supports_adaptive_thinking") is None
     assert jetbrains.state_policy == "responses_items_append_output"
     assert jetbrains.dispatch_model != foundry.dispatch_model
     assert jetbrains.dispatch_model.startswith("bridge-jetbrains-")

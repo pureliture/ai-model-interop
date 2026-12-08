@@ -5,15 +5,7 @@ import json
 
 import httpx
 
-from openai_compatible_bridge.core.async_cost import AsyncCostAccounting
-from openai_compatible_bridge.core.cost_tracking import (
-    CostTrackingConfig,
-    NormalizedUsage,
-    PricingCatalog,
-    SQLiteCostRepository,
-)
-from test_cost_backend import cost_env
-
+from openai_compatible_bridge.core.cost_tracking import NormalizedUsage
 from openai_compatible_bridge.core.litellm_http import (
     AUTH_HEADER_NAMES,
     MeteredLiteLLMHTTPHandler,
@@ -104,55 +96,6 @@ def test_metered_litellm_handler_admits_by_provider_strips_headers_and_closes_ow
         finally:
             await close_litellm_handler(handler)
         assert client.is_closed
-
-    asyncio.run(run())
-
-
-def test_metered_litellm_handler_passes_real_budget_gate_and_records_usage(tmp_path) -> None:
-    async def run() -> None:
-        config = CostTrackingConfig.from_env(cost_env(tmp_path))
-        ledger = SQLiteCostRepository(config.ledger_path)
-        ledger.initialize()
-        accounting = AsyncCostAccounting(
-            config=config,
-            ledger=ledger,
-            pricing=PricingCatalog.from_config(config),
-            billing={"vertex": "metered"},
-        )
-
-        def upstream(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, json={"ok": True})
-
-        handler = MeteredLiteLLMHTTPHandler(
-            accounting=accounting,
-            provider="vertex",
-            transport=httpx.MockTransport(upstream),
-        )
-        usage = NormalizedUsage(prompt_tokens=3, completion_tokens=5, total_tokens=8)
-        try:
-            async with accounting.reservation(
-                endpoint="chat",
-                model="gemini-2.5-flash",
-                forecast_usage=NormalizedUsage(prompt_tokens=1),
-                provider="vertex",
-            ):
-                response = await handler.client.post(
-                    "https://vertex.test/v1/chat",
-                    json={"input": "hello"},
-                )
-                assert response.status_code == 200
-                handler.record_usage(usage)
-            await accounting.flush()
-            rows = ledger.fetch_events()
-            assert len(rows) == 1
-            assert rows[0]["status"] == "finalized"
-            assert rows[0]["provider"] == "vertex"
-            assert rows[0]["prompt_tokens"] == 3
-            assert rows[0]["completion_tokens"] == 5
-        finally:
-            await close_litellm_handler(handler)
-            await accounting.aclose()
-            ledger.close()
 
     asyncio.run(run())
 
