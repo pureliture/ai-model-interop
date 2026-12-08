@@ -61,7 +61,7 @@ def litellm_chat_providers() -> frozenset[str]:
 
     `all` expands only to providers approved for broad enablement. Unknown,
     not-yet-implemented, or explicit-opt-in-only CSV entries never change their
-    legacy route unless named directly.
+    legacy route unless named directly without `all`.
     """
     raw = os.getenv("LITELLM_CHAT_PROVIDERS", "").strip().lower()
     if not raw or raw in _FLAG_FALSE_VALUES:
@@ -73,7 +73,7 @@ def litellm_chat_providers() -> frozenset[str]:
         if (canonical := _CHAT_PROVIDER_ALIASES.get(token)) in _IMPLEMENTED_LITELLM_CHAT_PROVIDERS
     )
     if "all" in tokens:
-        return _ALL_LITELLM_CHAT_PROVIDERS | ({"foundry"} if "foundry" in explicit else frozenset())
+        return _ALL_LITELLM_CHAT_PROVIDERS
     return explicit
 
 

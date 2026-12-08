@@ -259,7 +259,7 @@ def test_litellm_chat_providers_foundry_explicit_opt_in_and_all_exclusion(monkey
     assert litellm_chat_provider_enabled("foundry") is False
 
     monkeypatch.setenv("LITELLM_CHAT_PROVIDERS", "all,foundry")
-    assert litellm_chat_provider_enabled("foundry") is True
+    assert litellm_chat_provider_enabled("foundry") is False
 
     monkeypatch.setenv("LITELLM_CHAT_PROVIDERS", "off")
     assert litellm_chat_providers() == frozenset()
