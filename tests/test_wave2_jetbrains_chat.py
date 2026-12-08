@@ -728,6 +728,35 @@ def test_native_stream_cancellation_closes_upstream_without_success_usage() -> N
     asyncio.run(run())
 
 
+def test_dynamic_jetbrains_prefix_maps_native_model_without_bridge_namespace(monkeypatch) -> None:
+    monkeypatch.setenv("LITELLM_CHAT_PROVIDERS", "jetbrains")
+    captured: list[tuple[httpx.Request, dict[str, Any]]] = []
+
+    def handler(upstream_request: httpx.Request) -> httpx.Response:
+        captured.append((upstream_request, json.loads(upstream_request.content.decode())))
+        return httpx.Response(
+            200,
+            json=responses_payload(model="gpt-dynamic", output=_responses_text_output("dynamic ok")),
+            request=upstream_request,
+        )
+
+    jb = _native_jb(handler)
+    try:
+        with TestClient(_make_app(jb)) as client:
+            response = client.post("/v1/chat/completions", json=_chat_request(model="jetbrains:gpt-dynamic"))
+    finally:
+        asyncio.run(jb.close())
+
+    assert response.status_code == 200, response.text
+    assert response.json()["choices"][0]["message"]["content"] == "dynamic ok"
+    assert len(captured) == 1
+    upstream_request, upstream_body = captured[0]
+    assert str(upstream_request.url) == "https://grazie.test/v1/responses"
+    assert upstream_body["model"] == "gpt-dynamic"
+    assert "bridge-jetbrains" not in upstream_body["model"]
+    assert dict(upstream_request.headers)["x-llm-model"] == "openai"
+
+
 def test_flag_off_preserves_legacy_jetbrains_route(monkeypatch) -> None:
     monkeypatch.delenv("LITELLM_CHAT_PROVIDERS", raising=False)
     _register_alias(monkeypatch, key="wave2jb:test", provider_model="gpt-wave2", protocol="openai_responses")
