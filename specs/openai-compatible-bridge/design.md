@@ -291,7 +291,7 @@ Done when:
 - FastAPI app loads from `openai_compatible_bridge.main:app`.
 - An app factory or equivalent provider injection seam exists for tests.
 - Root implementation modules may still exist temporarily as migration scaffolding, but new package entrypoint works.
-- `pyproject.toml` can still use `package = false` if the app runs by module path, but Docker and local commands must point at the new package entrypoint by the end of M6.
+- `pyproject.toml` uses `package = true` for the packaged `interop` console script, while Docker keeps dependency-only installation with `--no-install-project` and runs the copied module tree.
 
 Evidence:
 

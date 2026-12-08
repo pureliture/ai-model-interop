@@ -264,7 +264,7 @@ JetBrains AI는 Grazie Gateway를 통해 OpenAI, Anthropic (Claude), xAI (Grok),
 
 * 인증: `JETBRAINS_AI_TOKEN`으로 정적 토큰을 주입하거나 별도 OAuth grant를 발급해 `JETBRAINS_AI_OAUTH_FILE`로 갱신 저장소를 지정한다. 별도 grant의 발급·갱신과 기존 Junie 로그인 유지가 한 환경에서 확인됐으나 모든 계정에 보장되지 않으며, [로그인 및 보안 제약](specs/jetbrains-grazie-provider/oauth-refresh.md)을 확인해야 한다.
   - OAuth access token은 일반적으로 1시간 동안 유효하다. 브리지는 만료 60초 전부터 refresh를 수행하며, 여러 worker/request가 동시에 만료를 만나도 저장소 옆의 lock 파일에 `flock`을 걸어 갱신을 직렬화하고 refresh token rotation을 원자적으로 저장한다.
-  - 갱신이 실패하거나 저장소가 복구 불가능한 `refresh_in_progress` 상태로 남으면 요청은 HTTP 401 `provider_auth_error`로 거절된다. 응답에는 `uv run python -m openai_compatible_bridge auth login --output <oauth-file> --replace` 형태의 재로그인 안내가 포함되며, upstream 응답이나 token 값은 노출하지 않는다.
+  - 갱신이 실패하거나 저장소가 복구 불가능한 `refresh_in_progress` 상태로 남으면 요청은 HTTP 401 `provider_auth_error`로 거절된다. 응답에는 `interop auth login --output <oauth-file> --replace` 형태의 재로그인 안내가 포함되며, upstream 응답이나 token 값은 노출하지 않는다.
 * Base URL: `JETBRAINS_AI_BASE_URL` (기본값: `https://ingrazzio-cloud-prod.labs.jb.gg`)
 * 동적 모델: `jetbrains:<native-model>` prefix로 registry 없이 직접 호출 가능 (예: `jetbrains:gpt-5.4`)
 * Codex `/v1/responses` 호환성: Codex 0.171 HTTP full replay에서 static/non-incremental `function`/`custom` namespace declaration을 flattening round-trip으로 지원한다. 브리지는 `(kind, namespace, name)`을 request-scoped `ToolBinding`에 보존하고, non-default namespace tool은 deterministic stable alias로 upstream에 노출한다. downstream `function_call`/`custom_tool_call`의 stream/non-stream 출력에는 exact inverse로 logical bare name과 원래 namespace를 복원한다. default `functions` namespace tool은 upstream에 bare name으로 노출하고 downstream에서는 `namespace`를 생략한다. replay된 `message` item의 `id`와 `reasoning.encrypted_content`도 수용해 multi-turn reasoning round-trip을 유지한다.
@@ -280,20 +280,24 @@ JetBrains AI는 Grazie Gateway를 통해 OpenAI, Anthropic (Claude), xAI (Grok),
 
 #### JetBrains OAuth CLI 온보딩
 
-새 PC의 새 사용자는 저장소 루트에서 한 명령으로 기본 경로 `~/.local/share/ai-model-interop/jetbrains-oauth.json`에 별도 grant를 발급할 수 있다.
+최종 명령은 `interop auth ...`다. 발급/상태/로그아웃 로직은 `core.jetbrains_auth.JetBrainsAuthService`에 분리되어 있고 CLI는 터미널 입출력만 담당하는 thin adapter다. 이후 local web setup page나 wizard가 같은 service를 재사용할 수 있지만, 현재 범위에는 web UI가 없다.
+
+저장소 루트에서 설치한 뒤 현재 shell의 PATH에 console script를 추가한다.
 
 ```sh
-./scripts/bridge auth login --probe
+uv sync --frozen
+export PATH="$PWD/.venv/bin:$PATH"
+interop auth login --probe
 ```
 
-`./scripts/bridge`는 저장소 루트에서 `uv run python -m openai_compatible_bridge ...`를 실행하는 wrapper다. `[tool.uv] package = false`를 유지하므로 `[project.scripts]`는 제공하지 않고, `python -m openai_compatible_bridge auth ...`가 canonical CLI다. `auth login`은 부모 디렉터리가 없으면 `0700`으로 만들고 OAuth 파일을 `0600`으로 저장하며, 기존 파일은 `--replace`가 있을 때만 `0600` 백업으로 옮긴 뒤 교체한다. 토큰 값은 출력하지 않는다. 상태와 제거는 다음 명령을 사용한다.
+`[project.scripts]`와 `[tool.uv] package = true`가 `.venv/bin/interop`를 만든다. checkout에서 직접 실행하는 fallback은 `./scripts/interop ...`이고, `python -m openai_compatible_bridge ...` 호환성도 유지한다. `auth login`은 부모 디렉터리가 없으면 `0700`으로 만들고 OAuth 파일을 `0600`으로 저장하며, 기존 파일은 `--replace`가 있을 때만 `0600` 백업으로 옮긴 뒤 교체한다. 토큰 값은 출력하지 않는다. 상태와 제거는 다음 명령을 사용한다.
 
 ```sh
-./scripts/bridge auth status
-./scripts/bridge auth logout --yes
+interop auth status
+interop auth logout --yes
 ```
 
-브라우저 자동 열기는 기본이며 `--no-browser`로 끌 수 있다. headless 원격 PC에서는 원격에서 `./scripts/bridge auth login --no-browser --probe`를 실행하고, 출력된 승인 URL의 `redirect_uri` 포트(예: `62345`)를 확인한다. 브라우저가 있는 로컬 PC에서 `ssh -N -L <port>:127.0.0.1:<port> user@remote-host`로 같은 포트를 포워딩한 채 URL을 열어 승인한다. redirect URI 포트가 고정되어 로컬 포트를 바꾸면 동작하지 않는다. 새 사용자 런북, 재로그인/`refresh_in_progress` 복구, 백업 취급은 [oauth-refresh.md](specs/jetbrains-grazie-provider/oauth-refresh.md)를 따른다.
+브라우저 자동 열기는 기본이며 `--no-browser`로 끌 수 있다. headless 원격 PC에서는 원격에서 `interop auth login --no-browser --probe`를 실행하고, 출력된 승인 URL의 `redirect_uri` 포트(예: `62345`)를 확인한다. 브라우저가 있는 로컬 PC에서 `ssh -N -L <port>:127.0.0.1:<port> user@remote-host`로 같은 포트를 포워딩한 채 URL을 열어 승인한다. redirect URI 포트가 고정되어 로컬 포트를 바꾸면 동작하지 않는다. 새 사용자 런북, 재로그인/`refresh_in_progress` 복구, 백업 취급은 [oauth-refresh.md](specs/jetbrains-grazie-provider/oauth-refresh.md)를 따른다.
 
 #### Junie ACP 모델 탐색과 OMP 연결
 
@@ -313,7 +317,7 @@ JAR가 해당 모델의 `maxOutputTokens`를 **null**로 선언한 경우, 브�
 로컬 실행 예시:
 
 ```sh
-./scripts/bridge auth login --probe
+interop auth login --probe
 export JETBRAINS_AI_OAUTH_FILE="$HOME/.local/share/ai-model-interop/jetbrains-oauth.json"
 export JUNIE_DISCOVERY_ENABLED=true
 export MODEL_LIST_INCLUDE='jetbrains:*'

@@ -178,7 +178,7 @@ def test_request_token_maps_refresh_failure_to_401_with_login_guidance():
     error = asyncio.run(run())
     assert getattr(error, "status_code") == 401
     assert getattr(error, "code") == "provider_auth_error"
-    assert "Re-authenticate with: uv run python -m openai_compatible_bridge auth login --output <oauth-file> --replace" in str(error)
+    assert "Re-authenticate with: interop auth login --output <oauth-file> --replace" in str(error)
 
 
 def test_stream_uses_resolved_config_api_key_without_oauth_store():

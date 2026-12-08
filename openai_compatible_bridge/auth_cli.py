@@ -1,20 +1,22 @@
-"""브리지 운영자용 인증 CLI."""
+"""`interop` CLI의 thin argparse adapter.
+
+인증 파일의 보안 불변식과 OAuth 발급 orchestration은
+`core.jetbrains_auth.JetBrainsAuthService`가 담당한다. 이 모듈은 사용자 입력,
+터미널 출력, 브라우저 열기만 담당하므로 이후 local web setup page나 wizard가
+같은 서비스를 재사용할 수 있다.
+"""
 
 from __future__ import annotations
 
 import argparse
-import json
 import math
-import os
 import pwd
 import shlex
-import stat
 import sys
-import time
+import webbrowser
 from datetime import datetime, timezone
-from pathlib import Path
 
-from openai_compatible_bridge import jetbrains_login
+from openai_compatible_bridge.core.jetbrains_auth import AuthFileStatus, JetBrainsAuthService
 from openai_compatible_bridge.providers.jetbrains_oauth import JetBrainsOAuthError
 
 DEFAULT_OAUTH_OUTPUT = "~/.local/share/ai-model-interop/jetbrains-oauth.json"
@@ -30,21 +32,6 @@ def _positive_seconds(value: str) -> float:
     return seconds
 
 
-def _output_path(raw: str) -> Path:
-    return Path(os.path.abspath(os.path.expanduser(raw)))
-
-
-def _ensure_private_parent(path: Path) -> None:
-    parent = path.parent
-    try:
-        if parent.exists():
-            return
-        parent.mkdir(parents=True, mode=0o700)
-        os.chmod(parent, 0o700)
-    except OSError:
-        raise JetBrainsOAuthError("OAuth 저장소 디렉터리를 0700으로 만들 수 없습니다.") from None
-
-
 def _yes_no_unknown(value: bool | None) -> str:
     if value is True:
         return "yes"
@@ -58,121 +45,71 @@ def _format_epoch(epoch: float) -> str:
     return f"{rendered} ({epoch:.0f})"
 
 
-def _owner_name(uid: int) -> str:
+def _format_mode(mode: int | None) -> str:
+    if mode is None:
+        return "unknown"
+    return f"0{mode:03o}"
+
+
+def _owner_name(uid: int | None) -> str:
+    if uid is None:
+        return "unknown"
     try:
         return f"{pwd.getpwuid(uid).pw_name} ({uid})"
     except KeyError:
         return str(uid)
 
 
-def inspect_auth_file(path: Path) -> tuple[dict, bool]:
-    """토큰 값 없이 OAuth 파일 상태를 읽는다. 두 번째 값은 파일 형식과 권한의 기본 유효성이다."""
-    info = {"path": str(path), "exists": False}
-    try:
-        details = path.lstat()
-    except FileNotFoundError:
-        return info, False
-    except OSError:
-        info["error"] = "stat-failed"
-        return info, False
-
-    mode = stat.S_IMODE(details.st_mode)
-    regular = stat.S_ISREG(details.st_mode)
-    info.update({
-        "exists": True,
-        "regular_file": regular,
-        "mode": f"0{mode:03o}",
-        "owner": _owner_name(details.st_uid),
-        "owner_uid": details.st_uid,
-        "hardlink_count": details.st_nlink,
-    })
-    parent_secure = False
-    try:
-        parent_details = path.parent.lstat()
-        parent_mode = stat.S_IMODE(parent_details.st_mode)
-        parent_secure = (
-            stat.S_ISDIR(parent_details.st_mode)
-            and parent_details.st_uid == os.geteuid()
-            and not (parent_mode & 0o077)
-        )
-        info["parent_mode"] = f"0{parent_mode:03o}"
-        info["parent_owner"] = _owner_name(parent_details.st_uid)
-    except OSError:
-        info["parent_mode"] = "unknown"
-        info["parent_owner"] = "unknown"
-    info["parent_secure"] = parent_secure
-
-    secure = (
-        regular and details.st_uid == os.geteuid() and not (mode & 0o077)
-        and details.st_nlink == 1 and parent_secure
-    )
-    info["secure_permissions"] = secure
-    if not regular:
-        info["error"] = "not-a-regular-file"
-        return info, False
-
-    try:
-        with path.open(encoding="utf-8") as stream:
-            state = json.load(stream)
-    except (OSError, ValueError):
-        info["error"] = "invalid-json"
-        return info, False
-    if not isinstance(state, dict):
-        info["error"] = "invalid-json"
-        return info, False
-
-    expiry = state.get("expires_at")
-    if isinstance(expiry, bool) or not isinstance(expiry, (int, float)) or not math.isfinite(expiry):
-        info["expires_at"] = None
-        info["expired"] = None
-    else:
-        expires_at = float(expiry)
-        info["expires_at"] = expires_at
-        info["expired"] = expires_at <= time.time()
-
-    refresh_token = state.get("refresh_token")
-    access_token = state.get("access_token")
-    refresh_in_progress = state.get("refresh_in_progress")
-    info["refresh_token_present"] = isinstance(refresh_token, str) and bool(refresh_token)
-    info["access_token_present"] = isinstance(access_token, str) and bool(access_token)
-    info["refresh_in_progress"] = refresh_in_progress if isinstance(refresh_in_progress, bool) else None
-    return info, secure
-
-
-def print_auth_status(info: dict) -> None:
-    print(f"path: {info['path']}")
-    print(f"exists: {'yes' if info.get('exists') else 'no'}")
-    if not info.get("exists"):
+def print_auth_status(status: AuthFileStatus) -> None:
+    print(f"path: {status.path}")
+    print(f"exists: {'yes' if status.exists else 'no'}")
+    if not status.exists:
         return
-    print(f"regular_file: {_yes_no_unknown(info.get('regular_file'))}")
-    print(f"mode: {info.get('mode', 'unknown')}")
-    print(f"owner: {info.get('owner', 'unknown')}")
-    print(f"parent_mode: {info.get('parent_mode', 'unknown')}")
-    print(f"parent_owner: {info.get('parent_owner', 'unknown')}")
-    print(f"secure_permissions: {_yes_no_unknown(info.get('secure_permissions'))}")
-    expires_at = info.get("expires_at")
-    if expires_at is None:
+    print(f"regular_file: {_yes_no_unknown(status.regular_file)}")
+    print(f"mode: {_format_mode(status.mode)}")
+    print(f"owner: {_owner_name(status.owner_uid)}")
+    print(f"parent_mode: {_format_mode(status.parent_mode)}")
+    print(f"parent_owner: {_owner_name(status.parent_owner_uid)}")
+    print(f"secure_permissions: {_yes_no_unknown(status.secure_permissions)}")
+    if status.expires_at is None:
         print("expires_at: missing-or-invalid")
     else:
-        print(f"expires_at: {_format_epoch(expires_at)}")
-    print(f"refresh_token: {'present' if info.get('refresh_token_present') else 'absent'}")
-    print(f"access_token: {'present' if info.get('access_token_present') else 'absent'}")
-    print(f"refresh_in_progress: {_yes_no_unknown(info.get('refresh_in_progress'))}")
-    print(f"expired: {_yes_no_unknown(info.get('expired'))}")
-    if info.get("error"):
-        print(f"error: {info['error']}")
+        print(f"expires_at: {_format_epoch(status.expires_at)}")
+    print(f"refresh_token: {'present' if status.refresh_token_present else 'absent'}")
+    print(f"access_token: {'present' if status.access_token_present else 'absent'}")
+    print(f"refresh_in_progress: {_yes_no_unknown(status.refresh_in_progress)}")
+    print(f"expired: {_yes_no_unknown(status.expired)}")
+    if status.error:
+        print(f"error: {status.error}")
+
+
+def _terminal_authorization_url_handler(*, open_browser: bool):
+    def handle(url: str) -> None:
+        print("브라우저에서 다음 주소를 열어 직접 승인하세요:", flush=True)
+        print(url, flush=True)
+        if not open_browser:
+            return
+        try:
+            opened = bool(webbrowser.open(url, new=1))
+        except Exception:
+            opened = False
+        if opened:
+            print("브라우저를 열었습니다. 승인이 끝나면 터미널로 돌아오세요.", flush=True)
+        else:
+            print("브라우저를 자동으로 열지 못했습니다. 위 URL을 직접 여세요.", flush=True)
+
+    return handle
 
 
 def _cmd_login(args: argparse.Namespace) -> int:
-    output = _output_path(args.output)
+    service = JetBrainsAuthService()
     try:
-        _ensure_private_parent(output)
-        outcome = jetbrains_login.login(
-            str(output),
+        outcome = service.login(
+            args.output,
             wait_seconds=args.timeout,
             replace=args.replace,
-            open_browser=not args.no_browser,
             probe=args.probe,
+            authorization_url_handler=_terminal_authorization_url_handler(open_browser=not args.no_browser),
         )
     except JetBrainsOAuthError as exc:
         print(str(exc), file=sys.stderr)
@@ -185,7 +122,7 @@ def _cmd_login(args: argparse.Namespace) -> int:
     print("다음 환경변수를 브리지 실행 환경에 설정하세요:")
     print(f"export JETBRAINS_AI_OAUTH_FILE={shlex.quote(outcome.path)}")
     print("적용 후 브리지를 재시작하세요. 상태 확인:")
-    print(f"uv run python -m openai_compatible_bridge auth status --output {shlex.quote(outcome.path)}")
+    print(f"interop auth status --output {shlex.quote(outcome.path)}")
     print("서비스 검증: GET /readyz?probe=jetbrains")
 
     if outcome.probe_status is None:
@@ -203,37 +140,21 @@ def _cmd_login(args: argparse.Namespace) -> int:
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
-    output = _output_path(args.output)
-    info, usable = inspect_auth_file(output)
-    print_auth_status(info)
-    return 0 if usable else 1
+    status = JetBrainsAuthService().status(args.output)
+    print_auth_status(status)
+    return 0 if status.usable else 1
 
 
 def _cmd_logout(args: argparse.Namespace) -> int:
-    output = _output_path(args.output)
-    lock_path = output.with_name(output.name + ".lock")
-    removed = []
-    for target in (output, lock_path):
-        try:
-            details = target.lstat()
-        except FileNotFoundError:
-            continue
-        except OSError:
-            print(f"OAuth 파일을 확인할 수 없습니다: {target}", file=sys.stderr)
-            return 1
-        if stat.S_ISDIR(details.st_mode):
-            print(f"디렉터리는 제거하지 않습니다: {target}", file=sys.stderr)
-            return 1
-        try:
-            os.unlink(target)
-        except OSError:
-            print(f"OAuth 파일을 제거할 수 없습니다: {target}", file=sys.stderr)
-            return 1
-        removed.append(target)
+    try:
+        outcome = JetBrainsAuthService().logout(args.output)
+    except JetBrainsOAuthError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
 
-    if removed:
+    if outcome.removed_paths:
         print("로컬 OAuth 파일을 제거했습니다.")
-        for target in removed:
+        for target in outcome.removed_paths:
             print(f"removed: {target}")
     else:
         print("제거할 로컬 OAuth 파일이 없습니다.")
@@ -243,8 +164,8 @@ def _cmd_logout(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="openai-compatible-bridge",
-        description="AI Model Interop bridge 운영 명령.",
+        prog="interop",
+        description="AI Model Interop 운영 명령.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
     auth = commands.add_parser("auth", help="JetBrains OAuth grant 관리")

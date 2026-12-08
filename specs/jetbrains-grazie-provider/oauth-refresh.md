@@ -10,19 +10,21 @@
 
 ## 정규화된 Auth CLI
 
-새 PC의 새 사용자는 저장소 루트에서 한 명령으로 기본 경로에 grant를 발급할 수 있다.
+최종 명령은 `interop auth ...`다. 발급/상태/로그아웃의 파일 보안 불변식과 OAuth orchestration은 `openai_compatible_bridge.core.jetbrains_auth.JetBrainsAuthService`에 있고, PKCE·JWT·Grazie probe primitive는 `openai_compatible_bridge.core.jetbrains_oauth_flow`에 있다. `interop` CLI는 argparse, 터미널 출력, 브라우저 열기만 담당하는 thin adapter다. 이후 local web setup page나 wizard를 붙여도 같은 service를 재사용해야 하며, 이번 범위에는 web UI를 구현하지 않는다.
+
+저장소 루트에서 개발 환경을 설치하면 `[project.scripts]`가 `.venv/bin/interop`를 만든다. 현재 shell에서는 다음처럼 PATH에 추가해 바로 사용할 수 있다.
 
 ```sh
-./scripts/bridge auth login --probe
+uv sync --frozen
+export PATH="$PWD/.venv/bin:$PATH"
+interop auth login --probe
 ```
 
-동등한 정규 명령은 다음과 같다. `scripts/bridge`는 저장소 루트를 찾아 이 명령을 실행하는 thin wrapper다.
+계속 사용하려면 shell profile에 같은 PATH를 추가하거나 `.venv/bin/interop`을 이미 PATH에 포함된 사용자 bin 디렉터리에 연결한다. checkout에서 직접 실행하는 fallback으로는 `./scripts/interop ...`를 쓸 수 있다. 이 wrapper는 `uv run python -m openai_compatible_bridge ...`를 호출한다.
 
-```sh
-uv run python -m openai_compatible_bridge auth login --probe
-```
+packaging은 `[project.scripts] interop = "openai_compatible_bridge.auth_cli:main"`과 `[tool.uv] package = true`를 사용한다. setuptools package discovery는 `openai_compatible_bridge*`로 제한해 tests/specs/contracts를 wheel에서 제외한다. Docker runtime image는 dependency layer에서 `--no-install-project`를 사용하므로 source copy 전의 기존 설치 순서와 캐시 구조를 유지하고, runtime은 이전처럼 `/app`에 복사한 source를 사용한다.
 
-이 저장소는 현재 `[tool.uv] package = false`를 유지하므로 `[project.scripts]` 진입점은 제공하지 않는다. `python -m openai_compatible_bridge`가 canonical 실행 방식이고, wrapper는 편의용이다.
+`python -m openai_compatible_bridge ...` 호환성도 유지한다. 설치형 또는 wrapper 없이 checkout 안에서 같은 argparse adapter를 실행할 수 있다는 뜻이며, 새 문서의 명령 예시는 모두 설치된 `interop` 기준이다.
 
 `auth login`의 기본 출력 경로는 `~/.local/share/ai-model-interop/jetbrains-oauth.json`이다. 동작은 다음과 같다.
 
@@ -38,27 +40,21 @@ uv run python -m openai_compatible_bridge auth login --probe
 다른 경로를 쓰려면 모든 auth 명령에 같은 `--output`을 지정한다.
 
 ```sh
-./scripts/bridge auth login --output /private/directory/oauth.json --replace --probe
-./scripts/bridge auth status --output /private/directory/oauth.json
-./scripts/bridge auth logout --output /private/directory/oauth.json --yes
+interop auth login --output /private/directory/oauth.json --replace --probe
+interop auth status --output /private/directory/oauth.json
+interop auth logout --output /private/directory/oauth.json --yes
 ```
 
 `auth status`는 경로, 존재 여부, 정규 파일 여부, 파일과 부모 디렉터리의 mode/owner, `expires_at`, access/refresh token 존재 여부, `refresh_in_progress`, access token 만료 여부를 출력한다. 토큰 값은 출력하지 않는다. `auth logout --yes`는 로컬 OAuth 파일과 옆의 `.lock` 파일만 제거하며 백업 파일은 유지한다.
 
-기존 명령도 계속 동작한다.
-
-```sh
-uv run python -m openai_compatible_bridge.jetbrains_login --output /private/directory/oauth.json
-```
-
-이 legacy 명령은 호환성 유지용이다. 새 온보딩과 재발급에는 부모 디렉터리 생성, 기본 경로, `--replace`, `--probe`, 상태/로그아웃 명령이 있는 `python -m openai_compatible_bridge auth ...`를 사용한다.
+기존 `python -m openai_compatible_bridge.jetbrains_login --output ...` 호출도 호환성 유지용으로 계속 동작한다. 새 온보딩과 재발급에는 부모 디렉터리 생성, 기본 경로, `--replace`, `--probe`, 상태/로그아웃 명령이 있는 `interop auth ...`를 사용한다.
 
 ## 새 사용자 런북
 
 ### 1. 사전 조건
 
 - 지원되는 macOS/Linux 사용자 계정과 `uv`가 있어야 한다.
-- 저장소를 checkout하고 의존성을 설치할 수 있어야 한다. `scripts/bridge` 또는 `uv run`이 처음 실행될 때 환경을 만들 수 있다.
+- 저장소를 checkout하고 `uv sync --frozen`으로 의존성과 `.venv/bin/interop`를 만들 수 있어야 한다. 현재 shell에서는 저장소 루트에서 `export PATH="$PWD/.venv/bin:$PATH"`를 실행해 `interop`를 PATH에 둔다.
 - 사용자가 자기 JetBrains Account로 승인할 수 있어야 한다. 다른 사람의 refresh token이나 Junie CLI 저장소를 복사하지 않는다.
 - `junie.jetbrains.com`, `oauth.account.jetbrains.com`, `ingrazzio-cloud-prod.labs.jb.gg`에 HTTPS로 접근할 수 있어야 한다.
 - 회사 MITM CA가 필요하면 `SSL_CERT_FILE` 또는 `SSL_CERT_DIR`를 먼저 설정한다. TLS 검증을 끄는 방법은 사용하지 않는다.
@@ -68,7 +64,7 @@ uv run python -m openai_compatible_bridge.jetbrains_login --output /private/dire
 로컬 브라우저가 있는 PC에서는 저장소 루트에서 다음을 실행한다.
 
 ```sh
-./scripts/bridge auth login --probe
+interop auth login --probe
 ```
 
 브라우저가 열리지 않거나 열 수 없는 환경이면 `--no-browser`를 추가한다. 출력된 URL을 사용자가 직접 열어 승인한다. CLI는 loopback callback이 열린 포트를 URL의 `redirect_uri`에 포함해 출력한다.
@@ -77,7 +73,7 @@ uv run python -m openai_compatible_bridge.jetbrains_login --output /private/dire
 
 - 파일 경로는 기본적으로 `~/.local/share/ai-model-interop/jetbrains-oauth.json`이다.
 - `export JETBRAINS_AI_OAUTH_FILE=...` 예시가 출력된다.
-- `--probe`를 붙였다면 `healthy: yes`를 확인한다. probe만 실패하고 종료 코드 2가 나오면 파일은 남아 있으므로 네트워크/TLS 설정을 고친 뒤 `auth status`와 서비스 readiness로 다시 확인한다.
+- `--probe`를 붙였다면 `healthy: yes`를 확인한다. probe만 실패하고 종료 코드 2가 나오면 파일은 남아 있으므로 네트워크/TLS 설정을 고친 뒤 `interop auth status`와 서비스 readiness로 다시 확인한다.
 
 ### 3. 서비스 환경변수 설정과 재시작
 
@@ -96,7 +92,7 @@ Compose는 파일 하나만 bind mount하지 않는다. atomic 교체가 가능�
 로컬 파일 상태를 확인한다.
 
 ```sh
-./scripts/bridge auth status
+interop auth status
 ```
 
 다음을 본다.
@@ -119,7 +115,7 @@ curl -sS 'http://127.0.0.1:8000/readyz?probe=jetbrains'
 갱신 실패, HTTP 401 `provider_auth_error`, 또는 `auth status`의 `refresh_in_progress: yes`는 자동 재시도하지 않는다. 새 grant로 교체한다.
 
 ```sh
-./scripts/bridge auth login --replace --probe
+interop auth login --replace --probe
 ```
 
 custom 경로를 쓰는 경우 같은 `--output`을 명시한다. 명령은 기존 파일을 `0600` 백업으로 옮긴 뒤 새 파일을 쓴다. 브리지는 요청 시점에 파일을 다시 읽지만, 서비스 환경이나 운영 절차상 일관성을 위해 재시작 후 `/readyz?probe=jetbrains`로 확인한다. 복구 후 백업 파일에는 민감한 refresh token이 남아 있을 수 있으므로 필요 없는 백업은 운영자가 명시적으로 안전하게 제거한다.
@@ -131,7 +127,7 @@ CLI의 OAuth callback은 브라우저에서 직접 열 수 있도록 원격 PC�
 1. 원격 PC에서 로그인을 시작한다.
 
    ```sh
-   ./scripts/bridge auth login --no-browser --probe
+   interop auth login --no-browser --probe
    ```
 
 2. 출력된 승인 URL에서 `redirect_uri`의 포트를 확인한다. 예를 들어 `http://localhost:62345`이면 포트는 `62345`다.
