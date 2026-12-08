@@ -272,7 +272,11 @@ JetBrains AI는 Grazie Gateway를 통해 OpenAI, Anthropic (Claude), xAI (Grok),
   - malformed structural input은 HTTP 400 `invalid_request_error`로 거부한다. valid하지만 이 flattening mode가 표현할 수 없는 tool/batch/choice는 provider 호출 전 HTTP 400 `unsupported_parameter`로 거부한다.
   - 미지원: id-less incremental tool declaration, non-identical multiple `additional_tools`, removal/redefinition temporal semantics, direct `tool_search`, hosted/program/MCP-native tool type, websocket continuation, `previous_response_id`/`item_reference`와 namespaced tool의 cache-backed continuation, cache에 저장된 effective tools/binding 복원.
   - custom tool은 `custom_tool_call`의 kind/name/namespace/raw input 문자열 복원까지만 보장하는 lossy compatibility mode다. custom grammar/format enforcement, `strict`, `defer_loading`, `output_schema`, `allowed_callers` fidelity는 지원하지 않는다.
-* LiteLLM Path B (기본 off): `LITELLM_CODEX_JETBRAINS=true`면 JetBrains `openai_responses` 모델의 `POST /v1/responses`만 LiteLLM SDK에 위임한다. flag를 제거하거나 `false`로 설정하고 브리지를 재시작하면 기존 flattening 경로로 돌아간다.
+* LiteLLM migration flags (모두 기본 off/empty): 전체 flag matrix, provider 상태, KEEP 경계, rollback 조건은 [LiteLLM migration status](docs/litellm-migration-status.md)에 정리한다.
+  - `LITELLM_NATIVE_RESPONSES=true`면 JetBrains `openai_responses` 모델의 `POST /v1/responses`만 LiteLLM SDK native passthrough로 위임한다. 이 변수가 설정되어 있으면 `true`/`false`가 우선하고, unset일 때만 legacy alias `LITELLM_CODEX_JETBRAINS`를 fallback으로 읽는다. `.env.example`은 명시적 off를 보여주기 위해 `LITELLM_NATIVE_RESPONSES=false`를 포함하므로, legacy alias fallback을 쓰려면 실제 `.env`에서 새 변수를 제거하거나 주석 처리해야 한다.
+  - `LITELLM_NATIVE_MESSAGES=true`면 JetBrains `anthropic_messages` 모델의 `POST /v1/messages`를 LiteLLM native passthrough로 위임한다.
+  - `LITELLM_CHAT_PROVIDERS`는 `/v1/chat/completions`의 provider별 opt-in CSV다. `all`은 `openai_compatible,ollama,vertex,jetbrains`만 확장한다. `foundry`는 mock-only/not production-verified이므로 `all`에 포함되지 않고, `all` 없이 `foundry`를 직접 명시한 경우만 켜진다.
+  - `LITELLM_BRIDGE_RESPONSES`와 `LITELLM_BRIDGE_MESSAGES`는 비native ingress의 Wave 3 cross-protocol bridge다. off이거나 parity가 입증되지 않은 route는 legacy fallback을 유지한다.
   - LiteLLM 1.111.1의 Responses 변환은 도구 스키마에서 유효한 키까지 제거할 수 있어, SDK의 `extra_body`로 원본 Responses 입력과 도구 선언을 전달한다. SDK에 주입한 HTTP 클라이언트 훅에서 원본 JSON/SSE와 usage를 관찰한다. 네이티브 스트리밍을 활성화하는 SDK 내부 모델 항목은 하나만 등록하며, 실제 Grazie 모델 ID는 요청 본문에 그대로 전달한다. SDK 소스 수정은 없다.
   - OAuth/TLS 설정과 전송 전 비용 예약은 재사용한다. continuation은 브리지 캐시에서 원본 item을 재생하며, 캐시는 인메모리이므로 롤백·재시작을 가로질러 유지되지 않는다.
 * 회사 MITM TLS: Grazie API 호출, OAuth refresh, 최초 OAuth code exchange는 항상 TLS verification을 유지한다(`verify=False` 경로가 없다). 회사 root CA가 필요하면 표준 `SSL_CERT_FILE`에 PEM bundle 경로를 지정하거나 `SSL_CERT_DIR`를 사용한다. `SSL_CERT_FILE`은 certifi의 공개 CA bundle을 먼저 로드한 context에 추가로 로드하므로 회사 root만 들어 있는 파일을 써도 공개 CA 신뢰를 잃지 않는다. 선택적으로 `truststore` 패키지가 설치되어 있고 `SSL_CERT_FILE`/`SSL_CERT_DIR`가 없으면 OS native trust store를 사용한다.
@@ -399,6 +403,12 @@ Client 요청에는 provider field를 넣지 않습니다. `model` 값이 regist
 | `JETBRAINS_AI_HTTP_TIMEOUT_SECONDS` | `HTTP_TIMEOUT_SECONDS` | 선택적 JetBrains HTTP timeout(초); OAuth 토큰 갱신 제한과 별개. |
 | `OLLAMA_HTTP_TIMEOUT_SECONDS` | `HTTP_TIMEOUT_SECONDS` | 선택적 Ollama HTTP timeout(초). |
 | `OPENAI_COMPAT_HTTP_TIMEOUT_SECONDS` | `HTTP_TIMEOUT_SECONDS` | 선택적 OpenAI 호환 upstream HTTP timeout(초). |
+| `LITELLM_NATIVE_RESPONSES` | `false` | JetBrains `openai_responses`의 `/v1/responses` native passthrough. 명시 값이 legacy alias보다 우선하며 unset일 때만 `LITELLM_CODEX_JETBRAINS` fallback. |
+| `LITELLM_NATIVE_MESSAGES` | `false` | JetBrains `anthropic_messages`의 `/v1/messages` native passthrough. |
+| `LITELLM_CHAT_PROVIDERS` | `""` | `/v1/chat/completions` LiteLLM provider CSV. `all`은 `openai_compatible,ollama,vertex,jetbrains`만 포함. `foundry`는 mock-only/not production-verified이며 `all` 없이 직접 명시한 경우만 opt-in. |
+| `LITELLM_BRIDGE_RESPONSES` | `false` | 비native `/v1/responses`의 Wave 3 cross-protocol bridge. parity 미입증 route는 legacy fallback 유지. |
+| `LITELLM_BRIDGE_MESSAGES` | `false` | 비native `/v1/messages`의 Wave 3 cross-protocol bridge. parity 미입증 route는 legacy fallback 유지. |
+| `LITELLM_CODEX_JETBRAINS` | `false` | legacy alias. `LITELLM_NATIVE_RESPONSES`가 unset일 때만 fallback으로 읽음. |
 | `OLLAMA_THINK` | `true` | Ollama `think` request field 기본값. `true`, `false`, `low`, `medium`, `high`, `omit` 지원. 요청별 `reasoning_effort`/`reasoning.effort`가 있으면 해당 요청에서 override. |
 | `STRUCTURED_OUTPUT_REPAIR_ENABLED` | `false` | Dynamic Ollama Cloud `json_schema` 실패에 한해 bounded repair chain 활성화. |
 | `STRUCTURED_OUTPUT_REPAIR_MODELS` | `ollama:qwen3.5:cloud,ollama:gemma4:31b-cloud,ollama:glm-5.2:cloud` | Repair 후보 모델 순서. 최대 3개만 사용하며 `metered` 후보의 각 HTTP 시도도 cost/budget gate를 통과해야 함. |

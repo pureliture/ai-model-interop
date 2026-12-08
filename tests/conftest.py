@@ -15,10 +15,40 @@ reload를 하지 않으므로 영향이 없다.
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 import openai_compatible_bridge.main as _app
 import openai_compatible_bridge.providers.vertex as _vertex
+
+# 운영 canary 환경변수가 로컬 테스트 프로세스에 상속돼도 각 테스트의 기본 flag 상태가
+# 오염되지 않도록 하는 migration flag 집합.
+_LITELLM_FLAG_ENV_VARS = (
+    "LITELLM_NATIVE_RESPONSES",
+    "LITELLM_NATIVE_MESSAGES",
+    "LITELLM_CODEX_JETBRAINS",
+    "LITELLM_CHAT_PROVIDERS",
+    "LITELLM_BRIDGE_RESPONSES",
+    "LITELLM_BRIDGE_MESSAGES",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_litellm_feature_flags():
+    """각 테스트 전 LiteLLM migration flag를 비우고 종료 후 ambient 값을 복원한다."""
+    snapshot = {name: os.environ.get(name) for name in _LITELLM_FLAG_ENV_VARS}
+    for name in _LITELLM_FLAG_ENV_VARS:
+        os.environ.pop(name, None)
+    try:
+        yield
+    finally:
+        for name, value in snapshot.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
 
 # bridge app이 Vertex provider에서 가져오는 심볼 이름들.
 _REBOUND_SYMBOLS = (

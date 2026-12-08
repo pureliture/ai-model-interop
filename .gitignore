@@ -20,5 +20,7 @@ graphify-out/
 .worktrees/
 .agents/
 Docs/
+!docs/
+!docs/litellm-migration-status.md
 
 .agents
