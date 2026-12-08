@@ -1,0 +1,603 @@
+{
+  "schema": "wave3-tool-parity-v1",
+  "cases": [
+    {
+      "id": "namespace-function-tool-choice",
+      "payload": {
+        "model": "gpt-test",
+        "instructions": "Use tools exactly as declared.",
+        "input": [
+          {
+            "type": "message",
+            "role": "user",
+            "content": "spawn a worker"
+          }
+        ],
+        "tools": [
+          {
+            "type": "namespace",
+            "name": "collaboration",
+            "description": "collaboration tools",
+            "tools": [
+              {
+                "type": "function",
+                "name": "spawn_agent",
+                "description": "Spawn an agent",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "task": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "task"
+                  ]
+                }
+              }
+            ]
+          }
+        ],
+        "tool_choice": {
+          "type": "function",
+          "name": "spawn_agent",
+          "namespace": "collaboration"
+        },
+        "parallel_tool_calls": false,
+        "max_output_tokens": 128,
+        "temperature": 0.2
+      },
+      "expected_chat_request": {
+        "messages": [
+          {
+            "role": "system",
+            "content": "Use tools exactly as declared."
+          },
+          {
+            "role": "user",
+            "content": "spawn a worker"
+          }
+        ],
+        "model": "gpt-test",
+        "tool_choice": {
+          "type": "function",
+          "function": {
+            "name": "nsf__collaboration__spawn_agent__wJ3C6ZbGE2_v"
+          }
+        },
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "nsf__collaboration__spawn_agent__wJ3C6ZbGE2_v",
+              "description": "[Call exactly as: nsf__collaboration__spawn_agent__wJ3C6ZbGE2_v. Logical tool: collaboration.spawn_agent.] Spawn an agent",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "task": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "task"
+                ]
+              }
+            }
+          }
+        ],
+        "temperature": 0.2,
+        "parallel_tool_calls": false,
+        "max_tokens": 128,
+        "stream": false
+      }
+    },
+    {
+      "id": "custom-tool-replay",
+      "payload": {
+        "model": "gpt-test",
+        "input": [
+          {
+            "type": "message",
+            "role": "user",
+            "content": "patch the file"
+          },
+          {
+            "type": "custom_tool_call",
+            "call_id": "call_patch",
+            "namespace": "editor",
+            "name": "apply_patch",
+            "input": "*** Begin Patch\n*** End Patch"
+          },
+          {
+            "type": "function_call_output",
+            "call_id": "call_patch",
+            "output": "patch applied"
+          }
+        ],
+        "tools": [
+          {
+            "type": "namespace",
+            "name": "editor",
+            "description": "editor tools",
+            "tools": [
+              {
+                "type": "custom",
+                "name": "apply_patch",
+                "description": "Apply a freeform patch"
+              }
+            ]
+          }
+        ]
+      },
+      "expected_chat_request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "patch the file"
+          },
+          {
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [
+              {
+                "id": "call_patch",
+                "type": "function",
+                "function": {
+                  "name": "nsc__editor__apply_patch__LHurvS9-GEW0",
+                  "arguments": "{\"input\": \"*** Begin Patch\\n*** End Patch\"}"
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "call_patch",
+            "content": "patch applied"
+          }
+        ],
+        "model": "gpt-test",
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "nsc__editor__apply_patch__LHurvS9-GEW0",
+              "description": "[Call exactly as: nsc__editor__apply_patch__LHurvS9-GEW0. Logical tool: editor.apply_patch.] Apply a freeform patch",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "input": {
+                    "type": "string",
+                    "description": "Raw freeform text input for nsc__editor__apply_patch__LHurvS9-GEW0."
+                  }
+                },
+                "required": [
+                  "input"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        ],
+        "stream": false
+      }
+    },
+    {
+      "id": "additional-tools-hoist",
+      "payload": {
+        "model": "gpt-test",
+        "input": [
+          {
+            "type": "additional_tools",
+            "id": "batch-1",
+            "role": "developer",
+            "tools": [
+              {
+                "type": "namespace",
+                "name": "operations",
+                "description": "operations tools",
+                "tools": [
+                  {
+                    "type": "function",
+                    "name": "spawn_agent",
+                    "description": "Spawn an operations agent",
+                    "parameters": {
+                      "type": "object",
+                      "properties": {}
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "role": "user",
+            "content": "run operations"
+          }
+        ],
+        "tool_choice": {
+          "type": "function",
+          "name": "spawn_agent",
+          "namespace": "operations"
+        }
+      },
+      "expected_chat_request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "run operations"
+          }
+        ],
+        "model": "gpt-test",
+        "tool_choice": {
+          "type": "function",
+          "function": {
+            "name": "nsf__operations__spawn_agent__eFRUUWRXBHjV"
+          }
+        },
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "nsf__operations__spawn_agent__eFRUUWRXBHjV",
+              "description": "[Call exactly as: nsf__operations__spawn_agent__eFRUUWRXBHjV. Logical tool: operations.spawn_agent.] Spawn an operations agent",
+              "parameters": {
+                "type": "object",
+                "properties": {}
+              }
+            }
+          }
+        ],
+        "stream": false
+      }
+    },
+    {
+      "id": "same-bare-name-across-namespaces",
+      "payload": {
+        "model": "gpt-test",
+        "input": "choose the operations implementation",
+        "tools": [
+          {
+            "type": "namespace",
+            "name": "collaboration",
+            "description": "collaboration tools",
+            "tools": [
+              {
+                "type": "function",
+                "name": "spawn_agent",
+                "description": "Spawn a collaboration agent",
+                "parameters": {
+                  "type": "object",
+                  "properties": {}
+                }
+              }
+            ]
+          },
+          {
+            "type": "namespace",
+            "name": "operations",
+            "description": "operations tools",
+            "tools": [
+              {
+                "type": "function",
+                "name": "spawn_agent",
+                "description": "Spawn an operations agent",
+                "parameters": {
+                  "type": "object",
+                  "properties": {}
+                }
+              }
+            ]
+          }
+        ],
+        "tool_choice": {
+          "type": "function",
+          "name": "spawn_agent",
+          "namespace": "operations"
+        }
+      },
+      "expected_chat_request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "choose the operations implementation"
+          }
+        ],
+        "model": "gpt-test",
+        "tool_choice": {
+          "type": "function",
+          "function": {
+            "name": "nsf__operations__spawn_agent__eFRUUWRXBHjV"
+          }
+        },
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "nsf__collaboration__spawn_agent__wJ3C6ZbGE2_v",
+              "description": "[Call exactly as: nsf__collaboration__spawn_agent__wJ3C6ZbGE2_v. Logical tool: collaboration.spawn_agent.] Spawn a collaboration agent",
+              "parameters": {
+                "type": "object",
+                "properties": {}
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "nsf__operations__spawn_agent__eFRUUWRXBHjV",
+              "description": "[Call exactly as: nsf__operations__spawn_agent__eFRUUWRXBHjV. Logical tool: operations.spawn_agent.] Spawn an operations agent",
+              "parameters": {
+                "type": "object",
+                "properties": {}
+              }
+            }
+          }
+        ],
+        "stream": false
+      }
+    },
+    {
+      "id": "default-and-nondefault-namespace-pass",
+      "payload": {
+        "model": "gpt-test",
+        "input": "ping with the default tool",
+        "tools": [
+          {
+            "type": "function",
+            "name": "ping",
+            "description": "Default namespace ping",
+            "parameters": {
+              "type": "object",
+              "properties": {}
+            }
+          },
+          {
+            "type": "namespace",
+            "name": "diagnostics",
+            "description": "diagnostics tools",
+            "tools": [
+              {
+                "type": "function",
+                "name": "ping",
+                "description": "Diagnostics ping",
+                "parameters": {
+                  "type": "object",
+                  "properties": {}
+                }
+              }
+            ]
+          }
+        ],
+        "tool_choice": {
+          "type": "function",
+          "name": "ping"
+        }
+      },
+      "expected_chat_request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "ping with the default tool"
+          }
+        ],
+        "model": "gpt-test",
+        "tool_choice": {
+          "type": "function",
+          "function": {
+            "name": "ping"
+          }
+        },
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "ping",
+              "description": "Default namespace ping",
+              "parameters": {
+                "type": "object",
+                "properties": {}
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "nsf__diagnostics__ping__eUZeu5cgo7dE",
+              "description": "[Call exactly as: nsf__diagnostics__ping__eUZeu5cgo7dE. Logical tool: diagnostics.ping.] Diagnostics ping",
+              "parameters": {
+                "type": "object",
+                "properties": {}
+              }
+            }
+          }
+        ],
+        "stream": false
+      }
+    },
+    {
+      "id": "legacy-message-serialization-fidelity",
+      "payload": {
+        "model": "gpt-test",
+        "instructions": "system instructions",
+        "input": [
+          {
+            "type": "message",
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "alpha"
+              },
+              {
+                "type": "input_text",
+                "text": "beta"
+              }
+            ]
+          },
+          {
+            "type": "message",
+            "role": "assistant",
+            "content": "prior answer"
+          },
+          {
+            "type": "message",
+            "role": "user",
+            "content": ""
+          }
+        ]
+      },
+      "expected_chat_request": {
+        "messages": [
+          {
+            "role": "system",
+            "content": "system instructions"
+          },
+          {
+            "role": "user",
+            "content": "alphabeta"
+          },
+          {
+            "role": "assistant",
+            "content": "prior answer"
+          },
+          {
+            "role": "user",
+            "content": ""
+          }
+        ],
+        "model": "gpt-test",
+        "stream": false
+      }
+    }
+  ],
+  "invalid_cases": [
+    {
+      "id": "ambiguous-bare-tool-choice",
+      "payload": {
+        "model": "gpt-test",
+        "input": "choose",
+        "tools": [
+          {
+            "type": "namespace",
+            "name": "collaboration",
+            "description": "collaboration tools",
+            "tools": [
+              {
+                "type": "function",
+                "name": "spawn_agent",
+                "description": "a",
+                "parameters": {
+                  "type": "object",
+                  "properties": {}
+                }
+              }
+            ]
+          },
+          {
+            "type": "namespace",
+            "name": "operations",
+            "description": "operations tools",
+            "tools": [
+              {
+                "type": "function",
+                "name": "spawn_agent",
+                "description": "b",
+                "parameters": {
+                  "type": "object",
+                  "properties": {}
+                }
+              }
+            ]
+          }
+        ],
+        "tool_choice": {
+          "type": "function",
+          "name": "spawn_agent"
+        }
+      },
+      "expected_error": {
+        "param": "tool_choice",
+        "code": "invalid_request_error",
+        "message": "tool_choice for tool 'spawn_agent' is ambiguous across namespaces; provide tool_choice.namespace.",
+        "message_contains": "ambiguous across namespaces"
+      }
+    },
+    {
+      "id": "same-logical-name-function-and-custom",
+      "payload": {
+        "model": "gpt-test",
+        "input": "choose",
+        "tools": [
+          {
+            "type": "namespace",
+            "name": "editor",
+            "description": "editor tools",
+            "tools": [
+              {
+                "type": "function",
+                "name": "apply_patch",
+                "description": "function variant",
+                "parameters": {
+                  "type": "object",
+                  "properties": {}
+                }
+              },
+              {
+                "type": "custom",
+                "name": "apply_patch",
+                "description": "custom variant"
+              }
+            ]
+          }
+        ]
+      },
+      "expected_error": {
+        "param": "tools[0]",
+        "code": "unsupported_parameter",
+        "message": "tool editor.apply_patch is declared as both function and custom; codex routing cannot distinguish these declarations.",
+        "message_contains": "both function and custom"
+      }
+    },
+    {
+      "id": "exposed-name-collision-is-rejected",
+      "payload": {
+        "model": "gpt-test",
+        "input": "choose",
+        "tools": [
+          {
+            "type": "function",
+            "name": "nsf__collaboration__spawn_agent__wJ3C6ZbGE2_v",
+            "description": "collision probe",
+            "parameters": {
+              "type": "object",
+              "properties": {}
+            }
+          },
+          {
+            "type": "namespace",
+            "name": "collaboration",
+            "description": "collaboration tools",
+            "tools": [
+              {
+                "type": "function",
+                "name": "spawn_agent",
+                "description": "a",
+                "parameters": {
+                  "type": "object",
+                  "properties": {}
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expected_error": {
+        "param": "tools[1]",
+        "code": "unsupported_parameter",
+        "message": "distinct logical tools generate the same upstream exposed name 'nsf__collaboration__spawn_agent__wJ3C6ZbGE2_v'.",
+        "message_contains": "same upstream exposed name"
+      }
+    }
+  ]
+}
