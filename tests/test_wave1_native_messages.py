@@ -315,6 +315,105 @@ def test_native_messages_effort_injects_adaptive_thinking_and_excludes_transport
         assert field not in captured[0]
 
 
+def test_native_messages_preserves_anthropic_cache_control_extensions(monkeypatch) -> None:
+    monkeypatch.setenv("LITELLM_NATIVE_MESSAGES", "1")
+    captured: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode()))
+        return httpx.Response(200, json=anthropic_message_payload(model="claude-wave1b-test"))
+
+    payload = {
+        "model": "jetbrains:claude-wave1b-test",
+        "max_tokens": 64,
+        "system": [
+            {"type": "text", "text": "cached system", "cache_control": {"type": "ephemeral"}}
+        ],
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "cached prompt",
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+            }
+        ],
+    }
+
+    jb = _native_jb(handler)
+    try:
+        with TestClient(_make_app(jb)) as client:
+            response = client.post("/v1/messages", json=payload)
+    finally:
+        asyncio.run(jb.close())
+
+    assert response.status_code == 200, response.text
+    assert len(captured) == 1
+    assert captured[0]["system"] == payload["system"]
+    assert captured[0]["messages"] == payload["messages"]
+
+
+def test_native_messages_flag_off_still_rejects_chat_incompatible_cache_control(monkeypatch) -> None:
+    monkeypatch.delenv("LITELLM_NATIVE_MESSAGES", raising=False)
+    payload = {
+        "model": "jetbrains:claude-wave1b-test",
+        "max_tokens": 64,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "cached prompt", "cache_control": {"type": "ephemeral"}}
+                ],
+            }
+        ],
+    }
+
+    with TestClient(_make_app(_FakeProvider())) as client:
+        response = client.post("/v1/messages", json=payload)
+
+    assert response.status_code == 400
+    assert "cache_control cannot be represented" in response.json()["error"]["message"]
+
+
+def test_native_messages_still_rejects_remote_image_sources(monkeypatch) -> None:
+    monkeypatch.setenv("LITELLM_NATIVE_MESSAGES", "1")
+    upstream_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal upstream_calls
+        upstream_calls += 1
+        return httpx.Response(200, json=anthropic_message_payload(model="claude-wave1b-test"))
+
+    payload = _messages_payload(
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image",
+                        "source": {"type": "url", "url": "https://example.invalid/image.png"},
+                    }
+                ],
+            }
+        ]
+    )
+
+    jb = _native_jb(handler)
+    try:
+        with TestClient(_make_app(jb)) as client:
+            response = client.post("/v1/messages", json=payload)
+    finally:
+        asyncio.run(jb.close())
+
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "invalid_request_error"
+    assert "only base64 image sources" in response.json()["error"]["message"]
+    assert upstream_calls == 0
+
+
 def test_native_messages_stream_is_byte_exact_and_records_terminal_usage(monkeypatch) -> None:
     monkeypatch.setenv("LITELLM_NATIVE_MESSAGES", "1")
     upstream_sse = anthropic_sse_payload(model="claude-wave1b-test", text="stream ok")
