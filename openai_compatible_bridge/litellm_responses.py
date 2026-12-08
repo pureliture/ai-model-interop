@@ -41,6 +41,7 @@ from openai_compatible_bridge.core.transforms import STANDARD_REASONING_EFFORTS
 from openai_compatible_bridge.providers.jetbrains import (
     HTTP_TIMEOUT_SECONDS,
     _grazie_headers,
+    effective_jetbrains_token,
 )
 from openai_compatible_bridge.providers.vertex import VertexAPIError
 from openai_compatible_bridge.responses_ingress import (
@@ -266,14 +267,7 @@ def _grazie_api_base(base_url: str) -> str:
 
 
 async def _effective_token(chat_client: Any, resolved_config: dict[str, Any] | None) -> str:
-    cfg = resolved_config or {}
-    token = str(cfg.get("api_key") or getattr(chat_client, "token", "") or "").strip()
-    if token:
-        return token
-    request_token = getattr(chat_client, "_request_token", None)
-    if request_token is None:
-        raise VertexAPIError(503, "JETBRAINS_AI_TOKEN is not configured.", code="provider_config_error")
-    return await request_token()
+    return await effective_jetbrains_token(chat_client, resolved_config)
 
 
 def _litellm_call_kwargs(
@@ -348,11 +342,7 @@ def _jetbrains_api_base_factory(context: LiteLLMRequestContext) -> str:
 async def _jetbrains_auth_hook(context: LiteLLMRequestContext) -> LiteLLMAuthMaterial:
     token = await _effective_token(context.upstream_client, context.resolved_config)
     headers, bearer = _native_headers_and_token(context.upstream_client, context.resolved_config, token)
-    strip_header_names = (
-        ("x-api-key", "x-goog-api-key")
-        if bearer
-        else ("authorization", "x-api-key", "x-goog-api-key")
-    )
+    strip_header_names = ("authorization", "x-api-key", "x-goog-api-key")
     return LiteLLMAuthMaterial(
         headers=headers,
         api_key=token if bearer else None,
@@ -369,6 +359,7 @@ def _jetbrains_client_factory(
         accounting=context.accounting,
         provider=_NATIVE_PROVIDER,
         strip_header_names=auth.strip_header_names,
+        inject_headers=auth.headers,
         timeout=httpx.Timeout(HTTP_TIMEOUT_SECONDS),
         ssl_verify=build_tls_verify(),
         transport=context.transport,
@@ -456,6 +447,7 @@ async def run_native_responses(
         stream=False,
         transport=_transport,
     )
+    ensure_litellm_model_registered(registration)
     auth = await registration.auth_hook(context)
     handler = registration.client_factory(context, auth)
     try:

@@ -4,7 +4,6 @@ import json
 
 import httpx
 import litellm
-import pytest
 
 from test_wave0_spike_helpers import (
     anthropic_message_payload,
@@ -106,16 +105,27 @@ def test_unregistered_custom_model_name_drops_adaptive_thinking_fields():
     assert "output_config" not in captured[0]
 
 
-def test_streaming_messages_public_route_fails_before_transport_without_optional_proxy_dependencies():
+def test_streaming_messages_public_route_reaches_transport_with_declared_optional_dependencies():
+    captured: list[httpx.Request] = []
+
     async def scenario():
         def responder(request: httpx.Request) -> httpx.Response:
+            captured.append(request)
             return httpx.Response(200, content=anthropic_sse_payload(), headers={"content-type": "text/event-stream"})
 
         client = make_async_client(responder)
+        stream = None
         try:
-            with pytest.raises(ModuleNotFoundError, match="orjson"):
-                await _messages_call(client=client, stream=True)
+            stream = await _messages_call(client=client, stream=True)
+            chunks = [chunk async for chunk in stream]
+            assert b"event: message_start" in b"".join(chunks)
+            assert b"event: message_delta" in b"".join(chunks)
         finally:
+            if stream is not None:
+                await stream.aclose()
             await client.close()
 
     run_async(scenario())
+
+    assert len(captured) == 1
+    assert str(captured[0].url) == f"{API_BASE}/v1/messages"

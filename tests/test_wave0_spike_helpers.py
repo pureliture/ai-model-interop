@@ -1,5 +1,6 @@
 """Shared mock-transport helpers for Wave 0 LiteLLM spike tests."""
 
+import asyncio
 import json
 from collections.abc import Awaitable, Callable
 from typing import Any, TypeVar
@@ -33,6 +34,38 @@ def make_async_client(
 
         hooks = {"request": [async_request_hook]}
     return AsyncHTTPHandler(transport=httpx.MockTransport(responder), event_hooks=hooks)
+
+
+class RecordingAccounting:
+    def __init__(self) -> None:
+        self.records = []
+
+    async def before_attempt(self, provider: str):
+        return object()
+
+    def record_attempt(self, reservation, usage) -> None:
+        self.records.append(usage)
+
+
+class ChunkedSseStream(httpx.AsyncByteStream):
+    def __init__(self, chunks: list[bytes], *, hang_after_first: bool = False) -> None:
+        self.chunks = chunks
+        self.hang_after_first = hang_after_first
+        self.closed = False
+        self.started = asyncio.Event()
+
+    async def __aiter__(self):
+        try:
+            for index, chunk in enumerate(self.chunks):
+                self.started.set()
+                yield chunk
+                if self.hang_after_first and index == 0:
+                    await asyncio.Event().wait()
+        finally:
+            await self.aclose()
+
+    async def aclose(self) -> None:
+        self.closed = True
 
 
 def anthropic_message_payload(*, model: str = "claude-sonnet-4-6", text: str = "ok") -> dict[str, Any]:

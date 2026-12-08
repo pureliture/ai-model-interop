@@ -9,7 +9,7 @@ from __future__ import annotations
 import codecs
 import copy
 import json
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from contextlib import suppress
 from typing import Any
 
@@ -194,6 +194,7 @@ class MeteredLiteLLMHTTPHandler(AsyncHTTPHandler):
         accounting: Any,
         provider: str,
         strip_header_names: Iterable[str] = (),
+        inject_headers: Mapping[str, str] | None = None,
         timeout: float | httpx.Timeout | None = None,
         ssl_verify: Any = None,
         transport: httpx.AsyncBaseTransport | None = None,
@@ -201,6 +202,7 @@ class MeteredLiteLLMHTTPHandler(AsyncHTTPHandler):
         self._accounting = accounting
         self._provider = provider
         self._strip_header_names = tuple(str(name) for name in strip_header_names)
+        self._inject_headers = dict(inject_headers or {})
         self._reservation = None
         self.admission_error: CostBudgetExceeded | CostConfigError | CostSubsystemUnhealthy | None = None
         self.last_response: httpx.Response | None = None
@@ -216,6 +218,8 @@ class MeteredLiteLLMHTTPHandler(AsyncHTTPHandler):
         self.record_usage(None)  # Holds an earlier failed wire attempt if the SDK reconnects.
         self.last_response = None
         strip_headers(request.headers, self._strip_header_names)
+        for name, value in self._inject_headers.items():
+            request.headers[name] = value
         try:
             self._reservation = await before_metered_attempt(self._accounting, self._provider)
         except (CostBudgetExceeded, CostConfigError, CostSubsystemUnhealthy) as exc:
