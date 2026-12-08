@@ -1,0 +1,94 @@
+{
+  "schema": "wave0-golden-wire-case/v1",
+  "case_id": "foundry-anthropic-messages",
+  "endpoint": "/v1/chat/completions",
+  "provider": "foundry",
+  "transport_target": "anthropic_messages",
+  "litellm_provider": "anthropic",
+  "baseline": "current mock/fixture behavior at origin/main cca0109d; no live upstream call",
+  "public_request": {
+    "model": "foundry:claude-sonnet-5",
+    "messages": [
+      {
+        "role": "system",
+        "content": "be precise"
+      },
+      {
+        "role": "user",
+        "content": "hello"
+      }
+    ],
+    "max_tokens": 32,
+    "top_p": 0.9,
+    "stream": false
+  },
+  "expected_upstream_request": {
+    "method": "POST",
+    "url_path": "/api/v2/llm/proxy/anthropic/v1/messages",
+    "headers": {
+      "Authorization": "Bearer <redacted>",
+      "Content-Type": "application/json",
+      "anthropic-version": "2023-06-01"
+    },
+    "body": {
+      "model": "claude-sonnet-5",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ],
+      "system": "be precise",
+      "max_tokens": 32,
+      "stream": false
+    }
+  },
+  "upstream_response": {
+    "status": 200,
+    "body": {
+      "id": "msg_foundry",
+      "type": "message",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "ok"
+        }
+      ],
+      "stop_reason": "end_turn",
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 2
+      }
+    }
+  },
+  "error_contract": {
+    "upstream_example": {
+      "status": 400,
+      "type": "invalid_request_error",
+      "code": "unsupported_parameter",
+      "param": "max_tokens"
+    },
+    "pre_stream": "return JSON error in the ingress shape with the same public status/type/code/param contract; redact bearer/JWT/api keys from message and code",
+    "mid_stream": "emit the endpoint-specific SSE error event and terminate the stream; do not convert an already-started stream into a late JSON error",
+    "redaction": "token values must be redacted and must never appear in artifacts, logs, error message, or error code"
+  },
+  "usage_event": {
+    "upstream": "message_start input/cache counters + message_delta output_tokens",
+    "bridge_event": "message_delta usage; missing terminal usage is not fabricated"
+  },
+  "cancellation_behavior": {
+    "client_disconnect": "request task cancellation closes the per-request client/connection and does not record success",
+    "upstream_cancel": "timeout/connect/read errors map to provider timeout/connection error contract",
+    "terminal_missing": "not applicable to non-streaming JSON",
+    "resource_cleanup": "response body is consumed or closed before client close; admission reservation is finalized once"
+  },
+  "stream": false,
+  "evidence": [
+    "tests/test_foundry_tool_calling.py::test_foundry_anthropic_tool_calling_non_stream"
+  ],
+  "parity_status": "baseline_recorded; LiteLLM parity pending Wave 1/2/3 implementation",
+  "notes": [
+    "Bearer auth plus anthropic-version header; OpenAI system role is joined into top-level system"
+  ]
+}

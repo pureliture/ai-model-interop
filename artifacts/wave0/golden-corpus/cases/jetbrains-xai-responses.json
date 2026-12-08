@@ -1,0 +1,104 @@
+{
+  "schema": "wave0-golden-wire-case/v1",
+  "case_id": "jetbrains-xai-responses",
+  "endpoint": "/v1/chat/completions",
+  "provider": "jetbrains",
+  "transport_target": "xai_responses",
+  "litellm_provider": "xai",
+  "baseline": "current mock/fixture behavior at origin/main cca0109d; no live upstream call",
+  "public_request": {
+    "model": "jetbrains:grok-4-fast",
+    "messages": [
+      {
+        "role": "system",
+        "content": "be precise"
+      },
+      {
+        "role": "user",
+        "content": "hello"
+      }
+    ],
+    "max_tokens": 32,
+    "reasoning_effort": "high",
+    "stream": false
+  },
+  "expected_upstream_request": {
+    "method": "POST",
+    "url_path": "/v1/responses",
+    "headers": {
+      "Authorization": "Bearer <redacted>",
+      "X-LLM-Model": "grok",
+      "X-Keep-Path": "true",
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "model": "grok-4-fast",
+      "input": [
+        {
+          "role": "system",
+          "content": "be precise"
+        },
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ],
+      "stream": false,
+      "max_output_tokens": 32,
+      "reasoning": {
+        "effort": "high"
+      }
+    }
+  },
+  "upstream_response": {
+    "status": 200,
+    "body": {
+      "id": "resp_xai",
+      "output": [
+        {
+          "type": "message",
+          "content": [
+            {
+              "type": "output_text",
+              "text": "ok"
+            }
+          ]
+        }
+      ],
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 2,
+        "total_tokens": 10
+      }
+    }
+  },
+  "error_contract": {
+    "upstream_example": {
+      "status": 400,
+      "type": "invalid_request_error",
+      "code": "unsupported_parameter",
+      "param": "reasoning_effort"
+    },
+    "pre_stream": "return JSON error in the ingress shape with the same public status/type/code/param contract; redact bearer/JWT/api keys from message and code",
+    "mid_stream": "not exercised by this case; covered by streaming cases",
+    "redaction": "token values must be redacted and must never appear in artifacts, logs, error message, or error code"
+  },
+  "usage_event": {
+    "upstream": "usage.input_tokens/output_tokens/total_tokens with optional details",
+    "bridge_event": "terminal response.completed/incomplete/failed response.usage; absent usage is not fabricated"
+  },
+  "cancellation_behavior": {
+    "client_disconnect": "request task cancellation closes the per-request client/connection and does not record success",
+    "upstream_cancel": "timeout/connect/read errors map to provider timeout/connection error contract",
+    "terminal_missing": "not applicable to non-streaming JSON",
+    "resource_cleanup": "response body is consumed or closed before client close; admission reservation is finalized once"
+  },
+  "stream": false,
+  "evidence": [
+    "tests/test_foundry_openai_responses.py::test_xai_request_maps_max_to_xhigh_and_omits_none"
+  ],
+  "parity_status": "baseline_recorded; LiteLLM parity pending Wave 1/2/3 implementation",
+  "notes": [
+    "JetBrains xAI accepts low/medium/high/xhigh only; unlike Foundry xAI there is no max→xhigh clamp. max/none are rejected at ingress before upstream."
+  ]
+}

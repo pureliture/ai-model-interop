@@ -1,0 +1,113 @@
+{
+  "schema": "wave0-golden-wire-case/v1",
+  "case_id": "jetbrains-google-generate-content",
+  "endpoint": "/v1/chat/completions",
+  "provider": "jetbrains",
+  "transport_target": "google_generate_content",
+  "litellm_provider": "gemini",
+  "baseline": "current mock/fixture behavior at origin/main cca0109d; no live upstream call",
+  "public_request": {
+    "model": "jetbrains:gemini-3-pro",
+    "messages": [
+      {
+        "role": "system",
+        "content": "be precise"
+      },
+      {
+        "role": "user",
+        "content": "hello"
+      }
+    ],
+    "max_tokens": 32,
+    "reasoning_effort": "high",
+    "stream": false
+  },
+  "expected_upstream_request": {
+    "method": "POST",
+    "url_template": "/v1beta1/projects/jetbrains-grazie/locations/global/publishers/google/models/{model}:generateContent",
+    "headers": {
+      "Authorization": "Bearer <redacted>",
+      "X-LLM-Model": "google",
+      "X-Keep-Path": "true",
+      "X-Free-Google-Api": "true",
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "contents": [
+        {
+          "role": "user",
+          "parts": [
+            {
+              "text": "hello"
+            }
+          ]
+        }
+      ],
+      "systemInstruction": {
+        "parts": [
+          {
+            "text": "be precise"
+          }
+        ]
+      },
+      "generationConfig": {
+        "maxOutputTokens": 32,
+        "thinkingConfig": {
+          "thinkingLevel": "HIGH"
+        }
+      }
+    }
+  },
+  "upstream_response": {
+    "status": 200,
+    "body": {
+      "candidates": [
+        {
+          "content": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "ok"
+              }
+            ]
+          },
+          "finishReason": "STOP"
+        }
+      ],
+      "usageMetadata": {
+        "promptTokenCount": 8,
+        "candidatesTokenCount": 2,
+        "totalTokenCount": 10
+      }
+    }
+  },
+  "error_contract": {
+    "upstream_example": {
+      "status": 400,
+      "type": "invalid_request_error",
+      "code": "unsupported_parameter",
+      "param": "reasoning_effort"
+    },
+    "pre_stream": "return JSON error in the ingress shape with the same public status/type/code/param contract; redact bearer/JWT/api keys from message and code",
+    "mid_stream": "not exercised by this case; covered by streaming cases",
+    "redaction": "token values must be redacted and must never appear in artifacts, logs, error message, or error code"
+  },
+  "usage_event": {
+    "upstream": "usageMetadata.promptTokenCount/candidatesTokenCount/totalTokenCount",
+    "bridge_event": "terminal normalized usage only when all required counts are non-negative integers"
+  },
+  "cancellation_behavior": {
+    "client_disconnect": "request task cancellation closes the per-request client/connection and does not record success",
+    "upstream_cancel": "timeout/connect/read errors map to provider timeout/connection error contract",
+    "terminal_missing": "not applicable to non-streaming JSON",
+    "resource_cleanup": "response body is consumed or closed before client close; admission reservation is finalized once"
+  },
+  "stream": false,
+  "evidence": [
+    "tests/test_jetbrains_reasoning.py::test_google_reasoning_body_includes_level_and_signature"
+  ],
+  "parity_status": "baseline_recorded; LiteLLM parity pending Wave 1/2/3 implementation",
+  "notes": [
+    "LiteLLM gemini custom proxy requires stripping ADC/x-goog-api-key behavior and injecting Grazie Bearer/JWT headers"
+  ]
+}

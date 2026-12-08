@@ -1,0 +1,89 @@
+{
+  "schema": "wave0-golden-wire-case/v1",
+  "case_id": "vertex-rerank-global",
+  "endpoint": "/v1/rerank",
+  "provider": "vertex",
+  "transport_target": "discoveryengine_rank_global",
+  "litellm_provider": "vertex_ai",
+  "baseline": "current mock/fixture behavior at origin/main cca0109d; no live upstream call",
+  "public_request": {
+    "model": "semantic-ranker-512",
+    "query": "hello",
+    "documents": [
+      "a",
+      "b"
+    ],
+    "top_n": 2
+  },
+  "expected_upstream_request": {
+    "method": "POST",
+    "url_template": "/v1/projects/{project}/locations/global/rankingConfigs/default_ranking_config:rank",
+    "headers": {
+      "Authorization": "Bearer <redacted-google-adc-token>",
+      "X-Goog-User-Project": "<optional-user-project>",
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "query": "hello",
+      "records": [
+        {
+          "id": "0",
+          "content": "a"
+        },
+        {
+          "id": "1",
+          "content": "b"
+        }
+      ],
+      "ignoreRecordDetailsInResponse": true,
+      "topN": 2,
+      "model": "semantic-ranker-512"
+    }
+  },
+  "upstream_response": {
+    "status": 200,
+    "body": {
+      "records": [
+        {
+          "id": "0",
+          "score": 0.9
+        },
+        {
+          "id": "1",
+          "score": 0.1
+        }
+      ]
+    }
+  },
+  "error_contract": {
+    "upstream_example": {
+      "status": 403,
+      "type": "permission_error",
+      "code": "permission_error",
+      "param": null
+    },
+    "pre_stream": "return JSON error in the ingress shape with the same public status/type/code/param contract; redact bearer/JWT/api keys from message and code",
+    "mid_stream": "not exercised by this case; covered by streaming cases",
+    "redaction": "token values must be redacted and must never appear in artifacts, logs, error message, or error code"
+  },
+  "usage_event": {
+    "upstream": "no token usage contract; request/response audit only",
+    "bridge_event": "no synthetic usage event"
+  },
+  "cancellation_behavior": {
+    "client_disconnect": "request task cancellation closes the per-request client/connection and does not record success",
+    "upstream_cancel": "timeout/connect/read errors map to provider timeout/connection error contract",
+    "terminal_missing": "not applicable to non-streaming JSON",
+    "resource_cleanup": "response body is consumed or closed before client close; admission reservation is finalized once"
+  },
+  "stream": false,
+  "evidence": [
+    "tests/test_bridge_package.py rerank route tests",
+    "litellm/llms/vertex_ai/rerank/transformation.py"
+  ],
+  "parity_status": "baseline_recorded; LiteLLM parity pending Wave 1/2/3 implementation",
+  "notes": [
+    "LiteLLM hardcodes locations/global; non-global registry models must remain custom",
+    "public documents are converted to string-id records; ignoreRecordDetailsInResponse is pinned true"
+  ]
+}

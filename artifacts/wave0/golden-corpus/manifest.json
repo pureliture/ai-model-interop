@@ -1,0 +1,29 @@
+{
+  "schema": "wave0-golden-corpus-manifest/v1",
+  "generated_at": "2026-12-08T07:51:23.778148Z",
+  "base_commit": "cca0109d74a5386bb857da65a2633f1667af4676",
+  "purpose": "mock/fixture-only wire contract baseline for LiteLLM migration; no live Grazie/Foundry/Vertex/Ollama calls and no astra verification",
+  "matrix": "matrix.json",
+  "cross_cutting": [
+    "cross-cutting/image-policy.json",
+    "cross-cutting/tool-namespace-contract.json",
+    "cross-cutting/streaming-cancellation.json"
+  ],
+  "case_count": 17,
+  "coverage_notes": [
+    "JetBrains openai/anthropic/xai/google transports",
+    "Foundry five transport targets",
+    "Vertex generateContent/MaaS/embeddings/rerank",
+    "Ollama",
+    "OpenAI-compatible",
+    "tools/namespace/additional_tools",
+    "image security policy",
+    "streaming SSE/error/usage/cancellation"
+  ],
+  "limitations": [
+    "baseline serialized requests are recorded from current mock-tested transformations; Wave 1/2/3 must prove byte/schema parity or document approved differences",
+    "live upstream smoke evidence is explicitly out of scope for Wave 0"
+  ],
+  "header_semantics": "headers in each case are the security/protocol-significant required subset, not necessarily every httpx default header; token values are placeholders",
+  "baseline_derivation": "cases were cross-checked against current mock-tested request builder implementations; any remaining ambiguity is a Wave 1/2 parity item rather than live-upstream evidence"
+}

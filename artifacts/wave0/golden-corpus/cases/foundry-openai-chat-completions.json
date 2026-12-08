@@ -1,0 +1,97 @@
+{
+  "schema": "wave0-golden-wire-case/v1",
+  "case_id": "foundry-openai-chat-completions",
+  "endpoint": "/v1/chat/completions",
+  "provider": "foundry",
+  "transport_target": "openai_chat_completions",
+  "litellm_provider": "openai_like",
+  "baseline": "current mock/fixture behavior at origin/main cca0109d; no live upstream call",
+  "public_request": {
+    "model": "foundry:gpt-6-astra",
+    "messages": [
+      {
+        "role": "system",
+        "content": "be precise"
+      },
+      {
+        "role": "user",
+        "content": "hello"
+      }
+    ],
+    "max_tokens": 32,
+    "top_p": 0.9,
+    "stream": false
+  },
+  "expected_upstream_request": {
+    "method": "POST",
+    "url_path": "/api/v2/llm/proxy/openai/v1/chat/completions",
+    "headers": {
+      "Authorization": "Bearer <redacted>",
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "model": "gpt-6-astra",
+      "messages": [
+        {
+          "role": "system",
+          "content": "be precise"
+        },
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ],
+      "stream": false,
+      "max_completion_tokens": 32,
+      "top_p": 0.9
+    }
+  },
+  "upstream_response": {
+    "status": 200,
+    "body": {
+      "choices": [
+        {
+          "message": {
+            "role": "assistant",
+            "content": "ok"
+          },
+          "finish_reason": "stop"
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 8,
+        "completion_tokens": 2,
+        "total_tokens": 10
+      }
+    }
+  },
+  "error_contract": {
+    "upstream_example": {
+      "status": 400,
+      "type": "invalid_request_error",
+      "code": "unsupported_parameter",
+      "param": "max_tokens"
+    },
+    "pre_stream": "return JSON error in the ingress shape with the same public status/type/code/param contract; redact bearer/JWT/api keys from message and code",
+    "mid_stream": "emit the endpoint-specific SSE error event and terminate the stream; do not convert an already-started stream into a late JSON error",
+    "redaction": "token values must be redacted and must never appear in artifacts, logs, error message, or error code"
+  },
+  "usage_event": {
+    "upstream": "usage.prompt_tokens/completion_tokens/total_tokens; stream requires or synthesizes terminal usage according to provider",
+    "bridge_event": "response.completed usage input_tokens/output_tokens/total_tokens or chat.completion.chunk usage"
+  },
+  "cancellation_behavior": {
+    "client_disconnect": "request task cancellation closes the per-request client/connection and does not record success",
+    "upstream_cancel": "timeout/connect/read errors map to provider timeout/connection error contract",
+    "terminal_missing": "not applicable to non-streaming JSON",
+    "resource_cleanup": "response body is consumed or closed before client close; admission reservation is finalized once"
+  },
+  "stream": false,
+  "evidence": [
+    "tests/test_foundry_chat.py::test_foundry_build_request_maps_max_tokens_to_max_completion_tokens"
+  ],
+  "parity_status": "baseline_recorded; LiteLLM parity pending Wave 1/2/3 implementation",
+  "notes": [
+    "public max_tokens becomes max_completion_tokens; non-default temperature is omitted for the current backend quirk"
+  ]
+}

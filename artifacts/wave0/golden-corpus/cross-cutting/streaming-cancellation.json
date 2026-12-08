@@ -1,0 +1,28 @@
+{
+  "schema": "wave0-streaming-cancellation-contract/v1",
+  "generated_at": "2026-12-08T07:51:23.778148Z",
+  "required_sequence_invariants": [
+    "SSE bytes pass through unchanged on native passthrough",
+    "terminal response.completed/incomplete/failed or protocol-equivalent terminal event is explicit",
+    "usage is recorded only from valid terminal/provider usage; missing usage is never fabricated as zero-cost success",
+    "mid-stream upstream error uses endpoint-specific SSE error shape after headers are committed"
+  ],
+  "cancellation_matrix": {
+    "client_disconnect": "bridge must stop consuming upstream, close the upstream response/stream, and record no successful terminal usage unless a valid terminal usage event was already observed",
+    "upstream_cancel": "transport cancellation/timeout maps to safe error without token leakage; partial SSE bytes are not retroactively treated as complete",
+    "terminal_missing": "stream ending without terminal event is incomplete/failed, never synthesized as completed",
+    "resource_cleanup": "per-request LiteLLM/custom HTTP handler and httpx response are closed exactly once; observer failure must not alter wire bytes"
+  },
+  "resource_cleanup": [
+    "LiteLLM stream aclose when present",
+    "observed response aclose",
+    "per-request handler close",
+    "usage reservation finalizes once even when observation fails"
+  ],
+  "evidence": [
+    "openai_compatible_bridge/litellm_responses.py::_ObservedStreamingResponse",
+    "openai_compatible_bridge/core/protocol_stream.py::stream_chat",
+    "tests/test_litellm_responses.py",
+    "tests/test_stream_usage.py"
+  ]
+}
