@@ -11,6 +11,7 @@ from dataclasses import replace
 from functools import partial
 from typing import Any, Self
 
+from .cost_policy import billing_config_with_product_defaults
 from .env_limits import LIMITS
 from .cost_tracking import (
     BudgetGate,
@@ -80,7 +81,7 @@ class AsyncCostAccounting:
         if min(queue_size, admission_workers, admission_timeout, shutdown_timeout) <= 0:
             raise ValueError("cost execution bounds must be positive")
         self.config = config
-        self.billing = dict(billing)
+        self.billing = billing_config_with_product_defaults(dict(billing))
         legacy = self.billing.get("openai_compat")
         modern = self.billing.get("openai_compatible")
         if legacy is not None and modern is not None and legacy != modern:
@@ -331,16 +332,17 @@ class AsyncCostAccounting:
 
 
 def _billing_config(source: Mapping[str, str]) -> dict[str, str]:
+    configured: dict[str, str] = {}
     try:
         values = json.loads(source.get("COST_PROVIDER_BILLING_JSON", "{}"))
-        if not isinstance(values, dict) or any(
+        if isinstance(values, dict) and not any(
             not isinstance(key, str) or not key or value not in {"metered", "subscription", "nonbillable"}
             for key, value in values.items()
         ):
-            return {}
-        return values
+            configured = values
     except (ValueError, TypeError):
-        return {}
+        pass
+    return billing_config_with_product_defaults(configured)
 
 
 def _strict_pricing(config: CostTrackingConfig) -> PricingCatalog:

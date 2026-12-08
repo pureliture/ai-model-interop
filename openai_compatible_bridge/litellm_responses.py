@@ -2,19 +2,17 @@
 
 from __future__ import annotations
 
-import codecs
 import copy
 import json
-import threading
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, AsyncIterator
 
 import httpx
 import litellm
-from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
 from openai_compatible_bridge.core.conversation_state import ConversationStateCache
+from openai_compatible_bridge.core.cost_policy import PRODUCT_DEFAULT_PROVIDER_COST_CLASSIFICATIONS
 from openai_compatible_bridge.core.cost_tracking import (
     CostBudgetExceeded,
     CostConfigError,
@@ -22,8 +20,22 @@ from openai_compatible_bridge.core.cost_tracking import (
     NormalizedUsage,
 )
 from openai_compatible_bridge.core.images import normalize_content
-from openai_compatible_bridge.core.metered_http import _observe_usage, _StreamUsage
-from openai_compatible_bridge.core.provider_adapter import map_http_error_for_provider
+from openai_compatible_bridge.core.litellm_errors import map_litellm_error
+from openai_compatible_bridge.core.litellm_http import (
+    MeteredLiteLLMHTTPHandler,
+    _ObservedStreamingResponse,
+    close_litellm_handler,
+)
+from openai_compatible_bridge.core.litellm_registry import (
+    LiteLLMAuthMaterial,
+    LiteLLMProviderRegistration,
+    LiteLLMRequestContext,
+    ensure_litellm_model_registered,
+    get_litellm_provider_registration,
+    namespaced_dispatch_model,
+    register_litellm_provider,
+)
+from openai_compatible_bridge.core.metered_http import _observe_usage
 from openai_compatible_bridge.core.tls import build_tls_verify
 from openai_compatible_bridge.core.transforms import STANDARD_REASONING_EFFORTS
 from openai_compatible_bridge.providers.jetbrains import (
@@ -37,9 +49,7 @@ from openai_compatible_bridge.responses_ingress import (
 )
 
 _NATIVE_PROVIDER = "jetbrains"
-_LITELLM_PROVIDER = "openai_like"
-_LITELLM_DISPATCH_MODEL = "bridge-grazie-responses"
-_MODEL_INFO = {"supported_endpoints": ["/v1/responses"]}
+_NATIVE_TRANSPORT_TARGET = "openai_responses"
 
 _CONTROL_FIELDS = {"model", "input", "stream", "previous_response_id"}
 
@@ -250,199 +260,6 @@ def native_forecast_usage(prepared: PreparedNativeResponsesRequest) -> Normalize
     )
 
 
-_OBSERVATION_BUFFER_LIMIT = 16 * 1024 * 1024
-
-
-class _ObservedStreamingResponse:
-    """httpx.Response proxy that observes SSE bytes while passing them through unchanged."""
-
-    def __init__(self, response: httpx.Response, record_usage: Any) -> None:
-        self._response = response
-        self._observer = _StreamUsage("chat", _NATIVE_PROVIDER)
-        self._decoder = codecs.getincrementaldecoder("utf-8")()
-        self._line_buffer = ""
-        self._exhausted = False
-        self._failed = False
-        self._observation_failed = False
-        self._recorded = False
-        self._record_usage = record_usage
-        self._event_data: list[str] = []
-        self._event_bytes = 0
-        self.terminal_response: dict[str, Any] | None = None
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._response, name)
-
-    def _fail_observation(self) -> None:
-        self._observation_failed = True
-        self._observer._discard()
-        self._line_buffer = ""
-        self._event_data.clear()
-        self._event_bytes = 0
-
-    def _finish_sse_event(self) -> None:
-        if self._observation_failed or not self._event_data:
-            return
-        data = "\n".join(self._event_data)
-        self._event_data.clear()
-        self._event_bytes = 0
-        try:
-            payload = json.loads(data)
-        except (ValueError, TypeError, RecursionError):
-            return
-        if not isinstance(payload, dict) or payload.get("type") not in {"response.completed", "response.incomplete", "response.failed"}:
-            return
-        response = payload.get("response")
-        if isinstance(response, dict):
-            self.terminal_response = copy.deepcopy(response)
-
-    def _feed_observation_line(self, line: str) -> None:
-        if self._observation_failed:
-            return
-        self._observer.feed_line(line)
-        if not line:
-            self._finish_sse_event()
-        elif line.startswith("data:"):
-            data = line[5:].removeprefix(" ")
-            size = len(data.encode("utf-8")) + 1
-            if self._event_bytes + size <= _OBSERVATION_BUFFER_LIMIT:
-                self._event_data.append(data)
-                self._event_bytes += size
-            else:
-                self._fail_observation()
-
-    def _finish_observation(self, *, final: bool = False) -> None:
-        if self._observation_failed:
-            return
-        try:
-            if final:
-                self._line_buffer += self._decoder.decode(b"", final=True)
-            while "\n" in self._line_buffer:
-                line, self._line_buffer = self._line_buffer.split("\n", 1)
-                self._feed_observation_line(line.rstrip("\r"))
-                if self._observation_failed:
-                    return
-            if len(self._line_buffer.encode("utf-8")) > _OBSERVATION_BUFFER_LIMIT:
-                self._fail_observation()
-                return
-            if final and self._line_buffer:
-                self._feed_observation_line(self._line_buffer.rstrip("\r"))
-                self._line_buffer = ""
-            if final and not self._observation_failed:
-                self._observer.finish()
-                self._finish_sse_event()
-        except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
-            self._fail_observation()
-
-    def _record_once(self) -> None:
-        if self._recorded:
-            return
-        self._recorded = True
-        usage = None
-        if self._response.status_code < 400:
-            terminal_usage_valid = self.terminal_response is not None and self._observer.usage is not None
-            if terminal_usage_valid:
-                usage = self._observer.usage
-            elif not self._failed and not self._observation_failed and (self._exhausted or self._observer.done):
-                usage = self._observer.usage
-        self._record_usage(usage)
-
-    async def aiter_bytes(self, chunk_size: int | None = None) -> AsyncIterator[bytes]:
-        try:
-            async for chunk in self._response.aiter_bytes(chunk_size=chunk_size):
-                if not self._observation_failed:
-                    try:
-                        self._line_buffer += self._decoder.decode(chunk)
-                        self._finish_observation()
-                    except UnicodeDecodeError:
-                        self._fail_observation()
-                yield chunk
-            self._finish_observation(final=True)
-            self._exhausted = True
-        except GeneratorExit:
-            if not self._observer.done:
-                self._failed = True
-            raise
-        except BaseException:
-            self._failed = True
-            raise
-        finally:
-            self._record_once()
-
-    async def aclose(self) -> None:
-        try:
-            self._record_once()
-        finally:
-            if not getattr(self._response, "is_closed", False):
-                await self._response.aclose()
-
-
-class _MeteredLiteLLMHTTPHandler(AsyncHTTPHandler):
-    """SDK handler whose request hook owns admission and whose response hook retains wire bytes."""
-
-    def __init__(
-        self,
-        *,
-        accounting: Any,
-        bearer: bool,
-        transport: httpx.AsyncBaseTransport | None = None,
-    ) -> None:
-        self._accounting = accounting
-        self._bearer = bearer
-        self._reservation = None
-        self.admission_error: CostBudgetExceeded | CostConfigError | CostSubsystemUnhealthy | None = None
-        self.last_response: httpx.Response | None = None
-        super().__init__(
-            timeout=httpx.Timeout(HTTP_TIMEOUT_SECONDS),
-            ssl_verify=build_tls_verify(),
-            follow_redirects=False,
-            transport=transport,
-            event_hooks={"request": [self._before_send], "response": [self._capture_response]},
-        )
-
-    async def _before_send(self, request: httpx.Request) -> None:
-        self.record_usage(None)  # Holds an earlier failed wire attempt if the SDK reconnects.
-        self.last_response = None
-        if not self._bearer:
-            request.headers.pop("Authorization", None)
-        try:
-            self._reservation = await _before_attempt(self._accounting)
-        except (CostBudgetExceeded, CostConfigError, CostSubsystemUnhealthy) as exc:
-            self.admission_error = exc
-            raise
-
-    async def _capture_response(self, response: httpx.Response) -> None:
-        self.last_response = response
-
-    def record_usage(self, usage: NormalizedUsage | None) -> None:
-        reservation, self._reservation = self._reservation, None
-        if reservation is not None:
-            with suppress(Exception):
-                self._accounting.record_attempt(reservation, usage)
-
-
-_STREAMING_MODEL_REGISTRATION_LOCK = threading.Lock()
-
-
-def _ensure_native_streaming_model_registration() -> None:
-    # Use one SDK model entry; public JetBrains model names are not bounded.
-    with _STREAMING_MODEL_REGISTRATION_LOCK:
-        if litellm.utils.supports_native_streaming(model=_LITELLM_DISPATCH_MODEL, custom_llm_provider=_LITELLM_PROVIDER):
-            return
-        litellm.register_model(
-            {
-                f"{_LITELLM_PROVIDER}/{_LITELLM_DISPATCH_MODEL}": {
-                    "litellm_provider": _LITELLM_PROVIDER,
-                    "mode": "responses",
-                    "supports_native_streaming": True,
-                }
-            },
-            persist_across_reloads=False,
-            custom_llm_provider=_LITELLM_PROVIDER,
-            add_to_provider_model_sets=False,
-        )
-
-
 def _grazie_api_base(base_url: str) -> str:
     base = base_url.rstrip("/")
     return base if base.endswith("/v1") else f"{base}/v1"
@@ -459,109 +276,15 @@ async def _effective_token(chat_client: Any, resolved_config: dict[str, Any] | N
     return await request_token()
 
 
-def _redact_token(text: Any, token: str) -> str | None:
-    if text is None:
-        return None
-    value = str(text)
-    return value.replace(token, "[redacted]") if token else value
-
-
-def _response_bytes_consumed(response: httpx.Response) -> bool:
-    try:
-        response.content
-    except httpx.ResponseNotRead:
-        return False
-    return True
-
-
-def _map_litellm_error(exc: Exception, *, token: str, handler: _MeteredLiteLLMHTTPHandler) -> Exception:
-    if handler.admission_error is not None:
-        return handler.admission_error
-
-    response = handler.last_response
-    if (
-        response is not None
-        and not 200 <= response.status_code < 300
-        and _response_bytes_consumed(response)
-    ):
-        try:
-            mapped = map_http_error_for_provider("jetbrains", response)
-        except (AttributeError, TypeError, ValueError):
-            return VertexAPIError(
-                response.status_code,
-                "JetBrains returned a malformed error response.",
-                code=str(response.status_code),
-            )
-        return VertexAPIError(
-            mapped.status_code,
-            _redact_token(mapped.message, token) or "JetBrains request failed",
-            code=_redact_token(mapped.code, token),
-        )
-    if response is not None and 200 <= response.status_code < 300:
-        message = getattr(exc, "message", None) or str(exc) or "JetBrains returned a malformed successful response."
-        return VertexAPIError(
-            502,
-            _redact_token(message, token) or "JetBrains returned a malformed successful response.",
-            code="bad_gateway",
-        )
-
-    status = getattr(exc, "status_code", None)
-    if not isinstance(status, int):
-        if isinstance(exc, httpx.TimeoutException) or "timeout" in type(exc).__name__.lower():
-            status = 504
-        elif isinstance(exc, httpx.RequestError) or "connection" in type(exc).__name__.lower():
-            status = 502
-        else:
-            status = 500
-    if not 400 <= status <= 599:
-        status = 502
-
-    body = getattr(exc, "body", None)
-    upstream_error: dict[str, Any] = {}
-    if isinstance(body, dict):
-        candidate = body.get("error")
-        if isinstance(candidate, dict):
-            upstream_error = candidate
-        elif isinstance(candidate, str):
-            upstream_error = {"message": candidate}
-    message = upstream_error.get("message") or getattr(exc, "message", None) or str(exc)
-    code = upstream_error.get("code") or upstream_error.get("type") or getattr(exc, "code", None)
-    if code is None:
-        code = {
-            400: "invalid_request_error",
-            401: "provider_auth_error",
-            403: "permission_error",
-            404: "not_found",
-            408: "timeout",
-            409: "conflict",
-            429: "rate_limit_error",
-            500: "upstream_error",
-            502: "connection_error",
-            503: "service_unavailable",
-            504: "timeout",
-        }.get(status, str(status))
-    return VertexAPIError(
-        status,
-        _redact_token(message, token) or "JetBrains request failed",
-        code=_redact_token(code, token),
-    )
-
-
-async def _before_attempt(accounting: Any) -> Any:
-    before_attempt = getattr(accounting, "before_attempt", None)
-    if before_attempt is None:
-        return None
-    return await before_attempt(_NATIVE_PROVIDER)
-
-
 def _litellm_call_kwargs(
     *,
     prepared: PreparedNativeResponsesRequest,
+    registration: LiteLLMProviderRegistration,
     provider_model: str,
     api_base: str,
     api_key: str | None,
     headers: dict[str, str],
-    handler: AsyncHTTPHandler,
+    handler: MeteredLiteLLMHTTPHandler,
 ) -> dict[str, Any]:
     # LiteLLM's Responses transformer may strip valid nested schema/content keys. It applies
     # extra_body only after that transform, so this overlay restores the exact client wire input
@@ -573,14 +296,14 @@ def _litellm_call_kwargs(
     }
     return {
         "input": prepared.wire_input,
-        "model": _LITELLM_DISPATCH_MODEL,
+        "model": registration.dispatch_model,
         "stream": prepared.stream,
-        "custom_llm_provider": _LITELLM_PROVIDER,
+        "custom_llm_provider": registration.litellm_provider,
         "api_base": api_base,
         "api_key": api_key,
         "extra_headers": headers,
         "extra_body": raw_wire_overlay,
-        "model_info": copy.deepcopy(_MODEL_INFO),
+        "model_info": {"supported_endpoints": list(registration.supported_endpoints)},
         "timeout": httpx.Timeout(HTTP_TIMEOUT_SECONDS),
         "client": handler,
         "num_retries": 0,
@@ -607,16 +330,6 @@ def _save_native_state(
     )
 
 
-async def _handler_close(handler: _MeteredLiteLLMHTTPHandler) -> None:
-    response = handler.last_response
-    if response is not None and not getattr(response, "is_closed", False):
-        with suppress(Exception):
-            await response.aclose()
-    with suppress(Exception):
-        await handler.close()
-    handler.record_usage(None)
-
-
 def _native_headers_and_token(chat_client: Any, resolved_config: dict[str, Any] | None, token: str) -> tuple[dict[str, str], bool]:
     cfg = resolved_config or {}
     headers = _grazie_headers(
@@ -626,6 +339,102 @@ def _native_headers_and_token(chat_client: Any, resolved_config: dict[str, Any] 
         grazie_agent=cfg.get("grazie_agent") or getattr(chat_client, "grazie_agent", None),
     )
     return headers, "Authorization" in headers
+
+
+def _jetbrains_api_base_factory(context: LiteLLMRequestContext) -> str:
+    return _grazie_api_base(getattr(context.upstream_client, "base_url", ""))
+
+
+async def _jetbrains_auth_hook(context: LiteLLMRequestContext) -> LiteLLMAuthMaterial:
+    token = await _effective_token(context.upstream_client, context.resolved_config)
+    headers, bearer = _native_headers_and_token(context.upstream_client, context.resolved_config, token)
+    strip_header_names = (
+        ("x-api-key", "x-goog-api-key")
+        if bearer
+        else ("authorization", "x-api-key", "x-goog-api-key")
+    )
+    return LiteLLMAuthMaterial(
+        headers=headers,
+        api_key=token if bearer else None,
+        secret=token,
+        strip_header_names=strip_header_names,
+    )
+
+
+def _jetbrains_client_factory(
+    context: LiteLLMRequestContext,
+    auth: LiteLLMAuthMaterial,
+) -> MeteredLiteLLMHTTPHandler:
+    return MeteredLiteLLMHTTPHandler(
+        accounting=context.accounting,
+        provider=_NATIVE_PROVIDER,
+        strip_header_names=auth.strip_header_names,
+        timeout=httpx.Timeout(HTTP_TIMEOUT_SECONDS),
+        ssl_verify=build_tls_verify(),
+        transport=context.transport,
+    )
+
+
+def _jetbrains_error_mapper(
+    exc: Exception,
+    token: str,
+    handler: MeteredLiteLLMHTTPHandler,
+) -> Exception:
+    return map_litellm_error(
+        exc,
+        provider=_NATIVE_PROVIDER,
+        token=token,
+        handler=handler,
+        error_factory=VertexAPIError,
+        provider_label="JetBrains",
+    )
+
+
+def _build_jetbrains_openai_responses_registration() -> LiteLLMProviderRegistration:
+    return LiteLLMProviderRegistration(
+        bridge_provider=_NATIVE_PROVIDER,
+        transport_target=_NATIVE_TRANSPORT_TARGET,
+        litellm_provider="openai_like",
+        dispatch_model=namespaced_dispatch_model(_NATIVE_PROVIDER, _NATIVE_TRANSPORT_TARGET),
+        supported_endpoints=("/v1/responses",),
+        native_streaming=True,
+        api_base_factory=_jetbrains_api_base_factory,
+        auth_hook=_jetbrains_auth_hook,
+        client_factory=_jetbrains_client_factory,
+        cost_classification=PRODUCT_DEFAULT_PROVIDER_COST_CLASSIFICATIONS[_NATIVE_PROVIDER],
+        state_policy="responses_items_append_output",
+        error_mapper=_jetbrains_error_mapper,
+        litellm_mode="responses",
+    )
+
+
+def _register_jetbrains_openai_responses() -> LiteLLMProviderRegistration:
+    try:
+        return get_litellm_provider_registration(_NATIVE_PROVIDER, _NATIVE_TRANSPORT_TARGET)
+    except KeyError:
+        return register_litellm_provider(_build_jetbrains_openai_responses_registration())
+
+
+JETBRAINS_OPENAI_RESPONSES_REGISTRATION = _register_jetbrains_openai_responses()
+
+
+def _native_request_context(
+    *,
+    chat_client: Any,
+    resolved_config: dict[str, Any] | None,
+    provider_model: str,
+    accounting: Any,
+    stream: bool,
+    transport: httpx.AsyncBaseTransport | None,
+) -> LiteLLMRequestContext:
+    return LiteLLMRequestContext(
+        upstream_client=chat_client,
+        resolved_config=resolved_config,
+        provider_model=provider_model,
+        accounting=accounting,
+        stream=stream,
+        transport=transport if transport is not None else getattr(chat_client, "litellm_transport", None),
+    )
 
 
 async def run_native_responses(
@@ -638,21 +447,26 @@ async def run_native_responses(
     state_cache: ConversationStateCache,
     _transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
-    token = await _effective_token(chat_client, resolved_config)
-    headers, bearer = _native_headers_and_token(chat_client, resolved_config, token)
-    handler = _MeteredLiteLLMHTTPHandler(
+    registration = get_litellm_provider_registration(_NATIVE_PROVIDER, _NATIVE_TRANSPORT_TARGET)
+    context = _native_request_context(
+        chat_client=chat_client,
+        resolved_config=resolved_config,
+        provider_model=provider_model,
         accounting=accounting,
-        bearer=bearer,
-        transport=_transport or getattr(chat_client, "litellm_transport", None),
+        stream=False,
+        transport=_transport,
     )
+    auth = await registration.auth_hook(context)
+    handler = registration.client_factory(context, auth)
     try:
         await litellm.aresponses(
             **_litellm_call_kwargs(
                 prepared=prepared,
+                registration=registration,
                 provider_model=provider_model,
-                api_base=_grazie_api_base(getattr(chat_client, "base_url", "")),
-                api_key=token if bearer else None,
-                headers=headers,
+                api_base=registration.api_base_factory(context),
+                api_key=auth.api_key,
+                headers=dict(auth.headers),
                 handler=handler,
             )
         )
@@ -678,9 +492,9 @@ async def run_native_responses(
     except (CostBudgetExceeded, CostConfigError, CostSubsystemUnhealthy):
         raise
     except Exception as exc:
-        raise _map_litellm_error(exc, token=token, handler=handler) from exc
+        raise registration.error_mapper(exc, auth.secret, handler) from exc
     finally:
-        await _handler_close(handler)
+        await close_litellm_handler(handler)
 
 
 async def iter_native_responses_sse(
@@ -693,14 +507,19 @@ async def iter_native_responses_sse(
     state_cache: ConversationStateCache,
     _transport: httpx.AsyncBaseTransport | None = None,
 ) -> AsyncIterator[bytes]:
-    token = await _effective_token(chat_client, resolved_config)
-    headers, bearer = _native_headers_and_token(chat_client, resolved_config, token)
-    _ensure_native_streaming_model_registration()
-    handler = _MeteredLiteLLMHTTPHandler(
+    registration = get_litellm_provider_registration(_NATIVE_PROVIDER, _NATIVE_TRANSPORT_TARGET)
+    context = _native_request_context(
+        chat_client=chat_client,
+        resolved_config=resolved_config,
+        provider_model=provider_model,
         accounting=accounting,
-        bearer=bearer,
-        transport=_transport or getattr(chat_client, "litellm_transport", None),
+        stream=True,
+        transport=_transport,
     )
+    auth = await registration.auth_hook(context)
+    # Use one SDK model entry; public JetBrains model names are not bounded.
+    ensure_litellm_model_registered(registration)
+    handler = registration.client_factory(context, auth)
     stream = None
     observed: _ObservedStreamingResponse | None = None
     raw_response: httpx.Response | None = None
@@ -708,10 +527,11 @@ async def iter_native_responses_sse(
         stream = await litellm.aresponses(
             **_litellm_call_kwargs(
                 prepared=prepared,
+                registration=registration,
                 provider_model=provider_model,
-                api_base=_grazie_api_base(getattr(chat_client, "base_url", "")),
-                api_key=token if bearer else None,
-                headers=headers,
+                api_base=registration.api_base_factory(context),
+                api_key=auth.api_key,
+                headers=dict(auth.headers),
                 handler=handler,
             )
         )
@@ -719,7 +539,12 @@ async def iter_native_responses_sse(
         content_type = raw_response.headers.get("content-type", "") if raw_response is not None else ""
         if raw_response is None or not 200 <= raw_response.status_code < 300 or not content_type.lower().startswith("text/event-stream"):
             raise VertexAPIError(502, "JetBrains did not return a native Responses event stream.", code="bad_gateway")
-        observed = _ObservedStreamingResponse(raw_response, handler.record_usage)
+        observed = _ObservedStreamingResponse(
+            raw_response,
+            handler.record_usage,
+            endpoint="chat",
+            provider=registration.bridge_provider,
+        )
         saved_terminal_state = False
         async for chunk in observed.aiter_bytes():
             if observed.terminal_response is not None and not saved_terminal_state:
@@ -733,7 +558,7 @@ async def iter_native_responses_sse(
     except (CostBudgetExceeded, CostConfigError, CostSubsystemUnhealthy):
         raise
     except Exception as exc:
-        raise _map_litellm_error(exc, token=token, handler=handler) from exc
+        raise registration.error_mapper(exc, auth.secret, handler) from exc
     finally:
         if stream is not None:
             aclose = getattr(stream, "aclose", None)
@@ -743,4 +568,4 @@ async def iter_native_responses_sse(
         if observed is not None:
             with suppress(Exception):
                 await observed.aclose()
-        await _handler_close(handler)
+        await close_litellm_handler(handler)
