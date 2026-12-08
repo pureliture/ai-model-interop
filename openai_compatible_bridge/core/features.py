@@ -34,8 +34,9 @@ def litellm_native_messages_enabled() -> bool:
 _CHAT_PROVIDER_ALIASES = {
     "openai_compat": "openai_compatible",
     "openai_compatible": "openai_compatible",
+    "ollama": "ollama",
 }
-_IMPLEMENTED_LITELLM_CHAT_PROVIDERS = frozenset({"openai_compatible"})
+_IMPLEMENTED_LITELLM_CHAT_PROVIDERS = frozenset({"openai_compatible", "ollama"})
 _FLAG_FALSE_VALUES = {"0", "false", "no", "off"}
 
 
