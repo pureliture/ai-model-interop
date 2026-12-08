@@ -133,14 +133,15 @@ def test_litellm_chat_providers_ollama_csv_alias_all_and_false_values(monkeypatc
     assert litellm_chat_provider_enabled("openai_compatible") is False
 
     monkeypatch.setenv("LITELLM_CHAT_PROVIDERS", "ollama,jetbrains")
-    assert litellm_chat_providers() == frozenset({"ollama"})
-    assert litellm_chat_provider_enabled("jetbrains") is False
+    assert litellm_chat_providers() == frozenset({"ollama", "jetbrains"})
+    assert litellm_chat_provider_enabled("jetbrains") is True
 
     monkeypatch.setenv("LITELLM_CHAT_PROVIDERS", "all")
-    assert litellm_chat_providers() == frozenset({"openai_compatible", "ollama", "vertex", "foundry"})
+    assert litellm_chat_providers() == frozenset({"openai_compatible", "ollama", "vertex", "jetbrains", "foundry"})
     assert litellm_chat_provider_enabled("openai_compat") is True
     assert litellm_chat_provider_enabled("ollama") is True
     assert litellm_chat_provider_enabled("vertex") is True
+    assert litellm_chat_provider_enabled("jetbrains") is True
 
     for value in ("", "0", "false", "no", "off"):
         monkeypatch.setenv("LITELLM_CHAT_PROVIDERS", value)

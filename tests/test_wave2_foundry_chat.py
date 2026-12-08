@@ -251,11 +251,11 @@ def test_litellm_chat_providers_foundry_csv_unknown_and_all_expansion(monkeypatc
     assert litellm_chat_provider_enabled("foundry") is True
     assert litellm_chat_provider_enabled("vertex") is False
 
-    monkeypatch.setenv("LITELLM_CHAT_PROVIDERS", "foundry,jetbrains")
+    monkeypatch.setenv("LITELLM_CHAT_PROVIDERS", "foundry,unknown_future")
     assert litellm_chat_providers() == frozenset({"foundry"})
 
     monkeypatch.setenv("LITELLM_CHAT_PROVIDERS", "all")
-    assert litellm_chat_providers() == frozenset({"openai_compatible", "ollama", "vertex", "foundry"})
+    assert litellm_chat_providers() == frozenset({"openai_compatible", "ollama", "vertex", "jetbrains", "foundry"})
 
     monkeypatch.setenv("LITELLM_CHAT_PROVIDERS", "off")
     assert litellm_chat_providers() == frozenset()
