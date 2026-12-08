@@ -56,6 +56,8 @@ from openai_compatible_bridge.responses_ingress import (
 )
 from openai_compatible_bridge.core.async_cost import AsyncCostAccounting, build_async_cost_accounting
 from openai_compatible_bridge.core.features import (
+    litellm_bridge_messages_enabled,
+    litellm_bridge_responses_enabled,
     litellm_chat_provider_enabled,
     litellm_native_messages_enabled,
     litellm_native_responses_enabled,
@@ -2242,6 +2244,307 @@ async def _litellm_native_anthropic_messages_response(
         )
 
 
+
+async def _litellm_bridge_anthropic_messages_response(
+    request: Request,
+    raw_payload: dict[str, Any],
+    *,
+    params: dict[str, Any],
+    resolved_config: dict[str, Any] | None,
+    provider: str,
+    provider_model: str,
+    protocol: str | None,
+) -> JSONResponse | StreamingResponse | dict[str, Any] | None:
+    """Messages ingress branch for non-Anthropic providers through LiteLLM's chat bridge."""
+    from litellm.llms.anthropic.messages.adapters.handler import (
+        LiteLLMMessagesToCompletionTransformationHandler,
+    )
+
+    from openai_compatible_bridge.core.metered_http import _StreamUsage
+    from openai_compatible_bridge.litellm_wave3 import (
+        Wave3UnsupportedRoute,
+        close_wave3_transport,
+        map_wave3_exception,
+        open_wave3_transport,
+        record_usage_object,
+        record_wire_usage,
+        resolve_wave3_route,
+        usage_from_wire_payload,
+    )
+
+    try:
+        route = resolve_wave3_route(
+            provider=provider,
+            resolved_config=resolved_config,
+            provider_model=provider_model,
+            protocol=protocol,
+            stream=bool(params["stream"]),
+            has_tools=params.get("tools") is not None,
+            reasoning_effort=None if provider in {"vertex", "ollama"} else params.get("reasoning_effort"),
+        )
+    except Wave3UnsupportedRoute:
+        return None
+
+    chat_client = _select_chat_client(request, provider)
+    accounting = _cost_accounting(request) or DisabledCostAccounting()
+    max_tokens = _effective_max_tokens(params["max_tokens"], provider, resolved_config) or params["max_tokens"]
+    forecast_usage = _anthropic_forecast_usage(params["messages"], params["max_tokens"])
+    stop_sequences = raw_payload.get("stop_sequences")
+    if isinstance(stop_sequences, str):
+        stop_sequences = [stop_sequences]
+
+    wire_contract: dict[str, Any] = {
+        "messages": copy.deepcopy(params["messages"]),
+        "max_tokens": max_tokens,
+    }
+    for key in ("temperature", "top_p", "stop", "tools", "tool_choice", "parallel_tool_calls"):
+        if params.get(key) is not None:
+            wire_contract[key] = copy.deepcopy(params[key])
+
+    adapter_kwargs: dict[str, Any] = {
+        "max_tokens": max_tokens,
+        "messages": copy.deepcopy(raw_payload["messages"]),
+        "model": route.litellm_model,
+        "metadata": copy.deepcopy(raw_payload.get("metadata")),
+        "stop_sequences": copy.deepcopy(stop_sequences),
+        "stream": bool(params["stream"]),
+        "system": copy.deepcopy(raw_payload.get("system")),
+        "temperature": raw_payload.get("temperature"),
+        "thinking": copy.deepcopy(raw_payload.get("thinking")),
+        "tool_choice": copy.deepcopy(raw_payload.get("tool_choice")),
+        "tools": copy.deepcopy(raw_payload.get("tools")),
+        "top_k": raw_payload.get("top_k"),
+        "top_p": raw_payload.get("top_p"),
+        "output_format": copy.deepcopy(raw_payload.get("output_format")),
+        "output_config": copy.deepcopy(raw_payload.get("output_config")),
+        "custom_llm_provider": route.litellm_provider,
+    }
+    adapter_kwargs = {key: value for key, value in adapter_kwargs.items() if value is not None}
+
+    if params["stream"]:
+        ctx = accounting.reservation(
+            endpoint="chat",
+            model=params["model"],
+            forecast_usage=forecast_usage,
+            provider=provider,
+        )
+        preflight_error = _preflight_reservation_now(ctx)
+        if preflight_error is not None:
+            try:
+                payload_err = json.loads(preflight_error.body.decode())
+                err_obj = payload_err.get("error", {})
+            except (ValueError, TypeError):
+                err_obj = {}
+            if preflight_error.status_code == 429:
+                return anthropic_error_response(
+                    message=err_obj.get("message", "Cost budget exceeded."),
+                    status_code=429,
+                    error_type="rate_limit_error",
+                )
+            return anthropic_error_response(
+                message=err_obj.get("message", "Cost tracking unavailable."),
+                status_code=503,
+                error_type="api_error",
+            )
+        ctx.is_stream = True
+        await ctx.__aenter__()
+        transport = None
+        stream = None
+        try:
+            transport = await open_wave3_transport(
+                route=route,
+                chat_client=chat_client,
+                resolved_config=resolved_config,
+                provider_model=provider_model,
+                accounting=accounting,
+                stream=True,
+                chat_request=wire_contract,
+            )
+            stream = await LiteLLMMessagesToCompletionTransformationHandler.async_anthropic_messages_handler(
+                **adapter_kwargs,
+                **transport.completion_kwargs,
+            )
+        except (CostBudgetExceeded, CostConfigError, CostSubsystemUnhealthy) as exc:
+            await ctx.__aexit__(type(exc), exc, exc.__traceback__)
+            if transport is not None:
+                await close_wave3_transport(transport)
+            return _anthropic_cost_tracking_error_response(exc)
+        except Exception as exc:
+            mapped = map_wave3_exception(transport, exc) if transport is not None else exc
+            await ctx.__aexit__(type(mapped), mapped, mapped.__traceback__)
+            if transport is not None:
+                await close_wave3_transport(transport)
+            if isinstance(mapped, VertexAPIError):
+                return anthropic_error_response(
+                    message=mapped.message,
+                    status_code=mapped.status_code,
+                    error_type=map_status_to_anthropic_error_type(mapped.status_code),
+                )
+            raise
+
+        async def event_generator():
+            observer = _StreamUsage("chat", provider)
+            decoder = __import__("codecs").getincrementaldecoder("utf-8")()
+            sse_buffer = ""
+
+            def rewrite_event(raw_event: str) -> str:
+                lines: list[str] = []
+                for line in raw_event.splitlines():
+                    observer.feed_line(line)
+                    if not line.startswith("data: "):
+                        lines.append(line)
+                        continue
+                    raw_data = line[len("data: ") :]
+                    try:
+                        payload = json.loads(raw_data)
+                    except (TypeError, ValueError):
+                        lines.append(line)
+                        continue
+                    message = payload.get("message") if isinstance(payload, dict) else None
+                    if isinstance(message, dict):
+                        message["model"] = params["model"]
+                    lines.append("data: " + json.dumps(payload, ensure_ascii=False))
+                return "\n".join(lines) + "\n\n"
+
+            def pop_events(*, final: bool = False) -> list[str]:
+                nonlocal sse_buffer
+                events: list[str] = []
+                while "\n\n" in sse_buffer:
+                    raw_event, sse_buffer = sse_buffer.split("\n\n", 1)
+                    events.append(rewrite_event(raw_event))
+                if final:
+                    if sse_buffer:
+                        for line in sse_buffer.splitlines():
+                            observer.feed_line(line)
+                        events.append(sse_buffer)
+                        sse_buffer = ""
+                    observer.finish()
+                return events
+
+            try:
+                async for chunk in stream:
+                    if isinstance(chunk, str):
+                        chunk = chunk.encode("utf-8")
+                    sse_buffer += decoder.decode(bytes(chunk))
+                    for event_bytes in pop_events():
+                        yield event_bytes.encode("utf-8")
+                sse_buffer += decoder.decode(b"", final=True)
+                for event_bytes in pop_events(final=True):
+                    yield event_bytes.encode("utf-8")
+                usage = observer.usage
+                if usage is not None:
+                    ctx.complete(usage)
+                    transport.handler.record_usage(usage)
+                await ctx.__aexit__(None, None, None)
+            except (CostBudgetExceeded, CostConfigError, CostSubsystemUnhealthy) as exc:
+                await ctx.__aexit__(type(exc), exc, exc.__traceback__)
+                yield sse_event(
+                    {
+                        "type": "error",
+                        "error": {
+                            "type": "rate_limit_error" if isinstance(exc, CostBudgetExceeded) else "api_error",
+                            "message": str(exc),
+                        },
+                    }
+                ).encode("utf-8")
+            except Exception as exc:
+                mapped = map_wave3_exception(transport, exc)
+                await ctx.__aexit__(type(mapped), mapped, mapped.__traceback__)
+                if isinstance(mapped, VertexAPIError):
+                    yield sse_event(
+                        {
+                            "type": "error",
+                            "error": {
+                                "type": map_status_to_anthropic_error_type(mapped.status_code),
+                                "message": mapped.message,
+                            },
+                        }
+                    ).encode("utf-8")
+                else:
+                    raise
+            finally:
+                aclose = getattr(stream, "aclose", None)
+                if aclose is not None:
+                    with suppress(Exception):
+                        await aclose()
+                await close_wave3_transport(transport)
+
+        return CostManagedStreamingResponse(
+            event_generator(),
+            cost_context=ctx,
+            media_type="text/event-stream",
+        )
+
+    transport = None
+    try:
+        async with accounting.reservation(
+            endpoint="chat",
+            model=params["model"],
+            forecast_usage=forecast_usage,
+            provider=provider,
+        ) as ctx:
+            transport = await open_wave3_transport(
+                route=route,
+                chat_client=chat_client,
+                resolved_config=resolved_config,
+                provider_model=provider_model,
+                accounting=accounting,
+                stream=False,
+                chat_request=wire_contract,
+            )
+            try:
+                result = await LiteLLMMessagesToCompletionTransformationHandler.async_anthropic_messages_handler(
+                    **adapter_kwargs,
+                    **transport.completion_kwargs,
+                )
+            except Exception as exc:
+                mapped = map_wave3_exception(transport, exc)
+                raise mapped from exc
+            usage = usage_from_wire_payload(transport)
+            if usage is not None:
+                ctx.complete(usage)
+                transport.handler.record_usage(usage)
+            else:
+                result_usage = result.get("usage") if isinstance(result, dict) else getattr(result, "usage", None)
+                record_wire_usage(transport) or record_usage_object(transport, result_usage)
+
+            payload = _wave3_plain_json(result)
+            if not isinstance(payload, dict):
+                raise VertexAPIError(502, "LiteLLM returned a malformed Anthropic Messages payload.", code="bad_gateway")
+            content_blocks = payload.get("content")
+            if isinstance(content_blocks, list) and any(
+                isinstance(block, dict) and block.get("type") == "tool_use" for block in content_blocks
+            ):
+                payload["content"] = [
+                    block
+                    for block in content_blocks
+                    if not (
+                        isinstance(block, dict)
+                        and block.get("type") == "text"
+                        and not str(block.get("text") or "")
+                    )
+                ]
+            payload = {
+                key: copy.deepcopy(payload[key])
+                for key in ("type", "role", "content", "stop_reason", "stop_sequence", "usage")
+                if key in payload
+            }
+            payload["id"] = new_anthropic_message_id()
+            payload["model"] = params["model"]
+            return payload
+    except (CostBudgetExceeded, CostConfigError, CostSubsystemUnhealthy) as exc:
+        return _anthropic_cost_tracking_error_response(exc)
+    except VertexAPIError as exc:
+        return anthropic_error_response(
+            message=exc.message,
+            status_code=exc.status_code,
+            error_type=map_status_to_anthropic_error_type(exc.status_code),
+        )
+    finally:
+        if transport is not None:
+            await close_wave3_transport(transport)
+
+
 @app.post("/v1/messages", response_model=None)
 async def create_anthropic_messages(
     request: Request,
@@ -2424,6 +2727,19 @@ async def create_anthropic_messages(
             provider_model=provider_model,
         )
 
+    if litellm_bridge_messages_enabled():
+        bridged = await _litellm_bridge_anthropic_messages_response(
+            request,
+            raw_payload,
+            params=params,
+            resolved_config=cfg,
+            provider=provider,
+            provider_model=provider_model,
+            protocol=protocol,
+        )
+        if bridged is not None:
+            return bridged
+
     if params["stream"]:
         ctx = accounting.reservation(
             endpoint="chat",
@@ -2497,6 +2813,362 @@ async def create_anthropic_messages(
             status_code=exc.status_code,
             error_type=map_status_to_anthropic_error_type(exc.status_code),
         )
+
+
+
+def _wave3_plain_json(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {str(key): _wave3_plain_json(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_wave3_plain_json(item) for item in value]
+    model_dump = getattr(value, "model_dump", None)
+    if callable(model_dump):
+        try:
+            return _wave3_plain_json(model_dump(mode="json", exclude_none=True))
+        except TypeError:
+            return _wave3_plain_json(model_dump(exclude_none=True))
+    return value
+
+
+def _wave3_response_text(response_payload: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for item in response_payload.get("output") or []:
+        if not isinstance(item, dict) or item.get("type") != "message":
+            continue
+        for block in item.get("content") or []:
+            if not isinstance(block, dict):
+                continue
+            text = block.get("text") or block.get("output_text")
+            if isinstance(text, str):
+                parts.append(text)
+    return "".join(parts)
+
+
+
+
+def _wave3_canonical_responses_payload(response_payload: dict[str, Any]) -> dict[str, Any]:
+    canonical: dict[str, Any] = {}
+    for key in ("id", "object", "created_at", "status", "model", "output", "usage", "incomplete_details"):
+        if key in response_payload:
+            canonical[key] = copy.deepcopy(response_payload[key])
+    canonical["output_text"] = _wave3_response_text(response_payload)
+    usage = canonical.get("usage")
+    if isinstance(usage, dict):
+        canonical_usage: dict[str, Any] = {
+            "input_tokens": int(usage.get("input_tokens", usage.get("prompt_tokens", 0)) or 0),
+            "output_tokens": int(usage.get("output_tokens", usage.get("completion_tokens", 0)) or 0),
+        }
+        canonical_usage["total_tokens"] = int(
+            usage.get("total_tokens") or canonical_usage["input_tokens"] + canonical_usage["output_tokens"]
+        )
+        for key in ("input_tokens_details", "output_tokens_details"):
+            if isinstance(usage.get(key), dict):
+                canonical_usage[key] = copy.deepcopy(usage[key])
+        canonical["usage"] = canonical_usage
+    return canonical
+
+
+def _wave3_usage_from_response_payload(response_payload: dict[str, Any]) -> NormalizedUsage | None:
+    usage = response_payload.get("usage")
+    if not isinstance(usage, dict):
+        return None
+    input_tokens = usage.get("input_tokens", usage.get("prompt_tokens", 0))
+    output_tokens = usage.get("output_tokens", usage.get("completion_tokens", 0))
+    try:
+        prompt = int(input_tokens or 0)
+        completion = int(output_tokens or 0)
+        total = int(usage.get("total_tokens") or prompt + completion)
+    except (TypeError, ValueError):
+        return None
+    return NormalizedUsage(prompt_tokens=prompt, completion_tokens=completion, total_tokens=total)
+
+
+def _save_wave3_responses_conversation_state(
+    *,
+    state_cache: ConversationStateCache,
+    response_id: str,
+    params: dict[str, Any],
+    response_payload: dict[str, Any],
+    conversation_state: dict[str, Any],
+) -> None:
+    tool_calls = conversation_state.get("tool_calls") if isinstance(conversation_state, dict) else []
+    text = _wave3_response_text(response_payload)
+    assistant_message: dict[str, Any] = {
+        "role": "assistant",
+        "content": text if text or not tool_calls else None,
+    }
+    if tool_calls:
+        assistant_message["tool_calls"] = copy.deepcopy(tool_calls)
+    state_cache.save_response(
+        response_id,
+        messages=[*copy.deepcopy(params["messages"]), assistant_message],
+        custom_tool_names=params.get("custom_tool_names") or set(),
+    )
+    google_parts = conversation_state.get("google_call_parts") if isinstance(conversation_state, dict) else {}
+    if isinstance(google_parts, dict):
+        for call_id, part in google_parts.items():
+            state_cache.save_google_call_part(str(call_id), part)
+
+
+async def _litellm_bridge_responses_response(
+    request: Request,
+    raw_payload: dict[str, Any],
+    *,
+    params: dict[str, Any],
+    resolved_config: dict[str, Any] | None,
+    provider: str,
+    provider_model: str,
+    protocol: str | None,
+    state_cache: ConversationStateCache,
+) -> JSONResponse | StreamingResponse | dict[str, Any] | None:
+    """Responses ingress branch for non-native providers through LiteLLM's chat bridge.
+
+    ``None`` means Wave 3 has no proven parity route and the caller must use the
+    unchanged legacy path.
+    """
+    from openai_compatible_bridge.litellm_tool_parity import (
+        build_tool_parity_chat_request,
+        run_prepared_litellm_tool_parity_response,
+        tool_parity_conversation_state,
+    )
+    from openai_compatible_bridge.litellm_wave3 import (
+        Wave3UnsupportedRoute,
+        close_wave3_transport,
+        map_wave3_exception,
+        normalized_usage_from_token_counts,
+        open_wave3_transport,
+        record_usage_object,
+        record_wire_usage,
+        resolve_wave3_route,
+        usage_from_wire_payload,
+    )
+
+    try:
+        route = resolve_wave3_route(
+            provider=provider,
+            resolved_config=resolved_config,
+            provider_model=provider_model,
+            protocol=protocol,
+            stream=bool(params["stream"]),
+            has_tools=params.get("tools") is not None,
+            response_format=params.get("response_format"),
+            reasoning_effort=params.get("reasoning_effort"),
+        )
+    except Wave3UnsupportedRoute:
+        return None
+
+    try:
+        parity_request = build_tool_parity_chat_request(
+            raw_payload,
+            state_cache=state_cache,
+            model=route.litellm_model,
+            custom_llm_provider=route.litellm_provider,
+            stream=params["stream"],
+        )
+    except ResponsesBadRequest as exc:
+        return openai_error_response(
+            message=exc.message,
+            status_code=400,
+            error_type="invalid_request_error",
+            code=exc.code,
+            param=exc.param,
+        )
+
+    chat_client = _select_chat_client(request, provider)
+    accounting = _cost_accounting(request) or DisabledCostAccounting()
+    forecast_usage = _anthropic_forecast_usage(params["messages"], params["max_tokens"] or 4096)
+
+    if params["stream"]:
+        ctx = accounting.reservation(
+            endpoint="chat",
+            model=params["model"],
+            forecast_usage=forecast_usage,
+            provider=provider,
+        )
+        preflight_error = _preflight_reservation_now(ctx)
+        if preflight_error is not None:
+            return preflight_error
+        ctx.is_stream = True
+        await ctx.__aenter__()
+        transport = None
+        stream = None
+        try:
+            transport = await open_wave3_transport(
+                route=route,
+                chat_client=chat_client,
+                resolved_config=resolved_config,
+                provider_model=provider_model,
+                accounting=accounting,
+                stream=True,
+                chat_request=parity_request.chat_request,
+            )
+            stream = await run_prepared_litellm_tool_parity_response(
+                parity_request,
+                model=route.litellm_model,
+                custom_llm_provider=route.litellm_provider,
+                stream=True,
+                **transport.completion_kwargs,
+            )
+        except (CostBudgetExceeded, CostConfigError, CostSubsystemUnhealthy) as exc:
+            await ctx.__aexit__(type(exc), exc, exc.__traceback__)
+            if transport is not None:
+                await close_wave3_transport(transport)
+            return _cost_tracking_error_response(exc)
+        except Exception as exc:
+            mapped = map_wave3_exception(transport, exc) if transport is not None else exc
+            await ctx.__aexit__(type(mapped), mapped, mapped.__traceback__)
+            if transport is not None:
+                await close_wave3_transport(transport)
+            if isinstance(mapped, VertexAPIError):
+                return openai_error_response(
+                    message=mapped.message,
+                    status_code=mapped.status_code,
+                    error_type=map_vertex_status_to_openai_type(mapped.status_code),
+                    code=mapped.code,
+                )
+            raise
+
+        stream_response_id = new_response_id()
+
+        async def event_generator():
+            terminal_response: dict[str, Any] | None = None
+            terminal_conversation_state: dict[str, Any] = {"tool_calls": [], "google_call_parts": {}}
+            try:
+                async for event in stream:
+                    payload = _wave3_plain_json(event)
+                    if not isinstance(payload, dict):
+                        continue
+                    event_type = str(payload.get("type") or "")
+                    response_payload = payload.get("response")
+                    if isinstance(response_payload, dict):
+                        response_payload = _wave3_canonical_responses_payload(response_payload)
+                        response_payload["id"] = stream_response_id
+                        response_payload["model"] = params["model"]
+                        payload["response"] = response_payload
+                    if event_type in {"response.completed", "response.incomplete", "response.failed"}:
+                        if isinstance(response_payload, dict):
+                            terminal_response = response_payload
+                            response_obj = getattr(event, "response", None)
+                            terminal_conversation_state = tool_parity_conversation_state(response_obj)
+                            usage = _wave3_usage_from_response_payload(response_payload)
+                            if usage is not None:
+                                ctx.complete(usage)
+                                transport.handler.record_usage(usage)
+                    yield responses_sse_event(event_type, payload)
+                await ctx.__aexit__(None, None, None)
+            except (CostBudgetExceeded, CostConfigError, CostSubsystemUnhealthy) as exc:
+                await ctx.__aexit__(type(exc), exc, exc.__traceback__)
+                yield responses_sse_event(
+                    "error",
+                    {"error": {"type": "rate_limit_error" if isinstance(exc, CostBudgetExceeded) else "api_error", "message": str(exc), "code": None}},
+                )
+            except Exception as exc:
+                mapped = map_wave3_exception(transport, exc)
+                await ctx.__aexit__(type(mapped), mapped, mapped.__traceback__)
+                if isinstance(mapped, VertexAPIError):
+                    yield responses_sse_event(
+                        "error",
+                        {"error": {"type": map_vertex_status_to_openai_type(mapped.status_code), "message": mapped.message, "code": mapped.code}},
+                    )
+                else:
+                    raise
+            finally:
+                aclose = getattr(stream, "aclose", None)
+                if aclose is not None:
+                    with suppress(Exception):
+                        await aclose()
+                await close_wave3_transport(transport)
+
+            if terminal_response is not None:
+                _save_wave3_responses_conversation_state(
+                    state_cache=state_cache,
+                    response_id=stream_response_id,
+                    params=params,
+                    response_payload=terminal_response,
+                    conversation_state=terminal_conversation_state,
+                )
+
+        return CostManagedStreamingResponse(
+            event_generator(),
+            cost_context=ctx,
+            media_type="text/event-stream",
+        )
+
+    transport = None
+    try:
+        async with accounting.reservation(
+            endpoint="chat",
+            model=params["model"],
+            forecast_usage=forecast_usage,
+            provider=provider,
+        ) as ctx:
+            transport = await open_wave3_transport(
+                route=route,
+                chat_client=chat_client,
+                resolved_config=resolved_config,
+                provider_model=provider_model,
+                accounting=accounting,
+                stream=False,
+                chat_request=parity_request.chat_request,
+            )
+            try:
+                response_obj = await run_prepared_litellm_tool_parity_response(
+                    parity_request,
+                    model=route.litellm_model,
+                    custom_llm_provider=route.litellm_provider,
+                    stream=False,
+                    **transport.completion_kwargs,
+                )
+            except Exception as exc:
+                mapped = map_wave3_exception(transport, exc)
+                raise mapped from exc
+            usage = usage_from_wire_payload(transport)
+            if usage is not None:
+                ctx.complete(usage)
+                transport.handler.record_usage(usage)
+            else:
+                response_usage = getattr(response_obj, "usage", None)
+                input_tokens = getattr(response_usage, "input_tokens", 0) if response_usage is not None else 0
+                output_tokens = getattr(response_usage, "output_tokens", 0) if response_usage is not None else 0
+                total_tokens = getattr(response_usage, "total_tokens", None) if response_usage is not None else None
+                usage = normalized_usage_from_token_counts(
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    total_tokens=total_tokens,
+                )
+                if usage is not None:
+                    ctx.complete(usage)
+                    transport.handler.record_usage(usage)
+                else:
+                    record_wire_usage(transport) or record_usage_object(transport, response_usage)
+
+            response_payload = _wave3_plain_json(response_obj)
+            if not isinstance(response_payload, dict):
+                raise VertexAPIError(502, "LiteLLM returned a malformed Responses payload.", code="bad_gateway")
+            response_payload = _wave3_canonical_responses_payload(response_payload)
+            response_payload["model"] = params["model"]
+            response_id = new_response_id()
+            response_payload["id"] = response_id
+            _save_wave3_responses_conversation_state(
+                state_cache=state_cache,
+                response_id=response_id,
+                params=params,
+                response_payload=response_payload,
+                conversation_state=tool_parity_conversation_state(response_obj),
+            )
+            return response_payload
+    except (CostBudgetExceeded, CostConfigError, CostSubsystemUnhealthy) as exc:
+        return _cost_tracking_error_response(exc)
+    except VertexAPIError as exc:
+        return openai_error_response(
+            message=exc.message,
+            status_code=exc.status_code,
+            error_type=map_vertex_status_to_openai_type(exc.status_code),
+            code=exc.code,
+        )
+    finally:
+        if transport is not None:
+            await close_wave3_transport(transport)
 
 
 def _responses_generate_kwargs(
@@ -2921,6 +3593,7 @@ async def create_responses(
 
     provider = (_chat_cfg or {}).get("provider", "vertex")
     provider_model = (_chat_cfg or {}).get("provider_model", params["model"])
+    protocol: str | None = None
     try:
         _validate_outgoing_messages(params["messages"], provider, _chat_cfg, provider_model)
     except VertexAPIError as exc:
@@ -2956,6 +3629,21 @@ async def create_responses(
 
     if provider == "openai_compatible":
         provider = "openai_compat"
+
+    if litellm_bridge_responses_enabled():
+        bridged = await _litellm_bridge_responses_response(
+            request,
+            raw_payload,
+            params=params,
+            resolved_config=_chat_cfg,
+            provider=provider,
+            provider_model=provider_model,
+            protocol=protocol,
+            state_cache=state_cache,
+        )
+        if bridged is not None:
+            return bridged
+
     chat_client = _select_chat_client(request, provider)
     accounting = _cost_accounting(request) or DisabledCostAccounting()
     forecast_usage = _anthropic_forecast_usage(params["messages"], params["max_tokens"] or 4096)
