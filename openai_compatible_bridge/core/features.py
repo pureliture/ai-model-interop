@@ -15,3 +15,17 @@ def litellm_codex_jetbrains_enabled() -> bool:
     """Delegate JetBrains OpenAI Responses traffic to LiteLLM native passthrough."""
     raw = os.getenv("LITELLM_CODEX_JETBRAINS", "0").strip().lower()
     return raw in {"1", "true", "yes", "on"}
+
+
+def litellm_native_responses_enabled() -> bool:
+    """Enable LiteLLM native Responses passthrough, with the legacy flag as fallback."""
+    raw = os.getenv("LITELLM_NATIVE_RESPONSES")
+    if raw is not None:
+        return raw.strip().lower() in {"1", "true", "yes", "on"}
+    return litellm_codex_jetbrains_enabled()
+
+
+def litellm_native_messages_enabled() -> bool:
+    """Delegate direct Anthropic Messages traffic to LiteLLM native passthrough."""
+    raw = os.getenv("LITELLM_NATIVE_MESSAGES", "0").strip().lower()
+    return raw in {"1", "true", "yes", "on"}

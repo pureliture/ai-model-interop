@@ -11,6 +11,7 @@ Vertex AI :predict 엔드포인트로 통역한다.
 from __future__ import annotations
 
 import asyncio
+import copy
 import fnmatch
 import json
 import logging
@@ -41,6 +42,7 @@ from openai_compatible_bridge.anthropic_ingress import (
     new_anthropic_message_id,
     openai_result_to_anthropic,
     parse_anthropic_chat_params,
+    parse_native_anthropic_messages_params,
     sse_event,
 )
 from openai_compatible_bridge.responses_ingress import (
@@ -53,7 +55,10 @@ from openai_compatible_bridge.responses_ingress import (
     responses_sse_event,
 )
 from openai_compatible_bridge.core.async_cost import AsyncCostAccounting, build_async_cost_accounting
-from openai_compatible_bridge.core.features import litellm_codex_jetbrains_enabled
+from openai_compatible_bridge.core.features import (
+    litellm_native_messages_enabled,
+    litellm_native_responses_enabled,
+)
 from openai_compatible_bridge.core.conversation_state import (
     ConversationStateCache,
     get_default_conversation_state_cache,
@@ -69,6 +74,7 @@ from openai_compatible_bridge.core.cost_tracking import (
 )
 from openai_compatible_bridge.providers.foundry import FoundryChatClient
 from openai_compatible_bridge.providers.jetbrains import (
+    JETBRAINS_ANTHROPIC_PROTOCOL,
     JETBRAINS_OPENAI_PROTOCOL,
     JetBrainsChatClient,
     infer_jetbrains_protocol,
@@ -2005,12 +2011,214 @@ def _anthropic_stream(
     )
 
 
+class _NativeStreamingResponse(StreamingResponse):
+    def __init__(self, content: Any, *, iterator: AsyncGenerator[bytes, None], **kwargs: Any) -> None:
+        super().__init__(content, **kwargs)
+        self._iterator = iterator
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with suppress(Exception):
+                await self._iterator.aclose()
+
+
+_NATIVE_ANTHROPIC_OPTIONAL_FIELDS = frozenset({
+    "container",
+    "metadata",
+    "output_config",
+    "service_tier",
+    "stop_sequences",
+    "system",
+    "temperature",
+    "thinking",
+    "tool_choice",
+    "tools",
+    "top_k",
+    "top_p",
+})
+
+
+def _native_anthropic_optional_params(
+    raw_payload: dict[str, Any],
+    params: dict[str, Any],
+) -> dict[str, Any]:
+    """Anthropic Messages semantic fields만 native upstream으로 전달한다."""
+    optional = {
+        key: copy.deepcopy(raw_payload[key])
+        for key in _NATIVE_ANTHROPIC_OPTIONAL_FIELDS
+        if key in raw_payload and raw_payload[key] is not None
+    }
+    stop_sequences = optional.get("stop_sequences")
+    if isinstance(stop_sequences, str):
+        optional["stop_sequences"] = [stop_sequences]
+    if params.get("reasoning_effort") is not None and optional.get("thinking") is None:
+        optional["thinking"] = {"type": "adaptive"}
+    return optional
+
+
+def _anthropic_cost_tracking_error_response(
+    exc: CostBudgetExceeded | CostConfigError | CostSubsystemUnhealthy,
+) -> JSONResponse:
+    if isinstance(exc, CostBudgetExceeded):
+        return anthropic_error_response(
+            message="Cost budget exceeded.",
+            status_code=429,
+            error_type="rate_limit_error",
+        )
+    return anthropic_error_response(
+        message=str(exc),
+        status_code=503,
+        error_type="api_error",
+    )
+
+
+def _could_use_native_anthropic_model(model: str) -> bool:
+    if not litellm_native_messages_enabled():
+        return False
+    if model.startswith(JETBRAINS_DYNAMIC_MODEL_PREFIX):
+        return bool(model[len(JETBRAINS_DYNAMIC_MODEL_PREFIX):].strip())
+    cfg = _main_model_config(model)
+    if not cfg or cfg.get("provider") != "jetbrains":
+        return False
+    protocol = cfg.get("protocol") or infer_jetbrains_protocol(cfg.get("provider_model", model))
+    return protocol == JETBRAINS_ANTHROPIC_PROTOCOL
+
+
+async def _litellm_native_anthropic_messages_response(
+    request: Request,
+    raw_payload: dict[str, Any],
+    params: dict[str, Any],
+    *,
+    resolved_config: dict[str, Any] | None,
+    provider_model: str,
+) -> JSONResponse | StreamingResponse | dict[str, Any]:
+    """Anthropic Messages ingress branch for LiteLLM native JetBrains passthrough."""
+    from openai_compatible_bridge.litellm_anthropic import (
+        JETBRAINS_ANTHROPIC_MESSAGES_REGISTRATION,
+        anthropic_request_context,
+        iter_anthropic_messages_sse,
+        run_anthropic_messages,
+    )
+
+    optional_params = _native_anthropic_optional_params(raw_payload, params)
+    chat_client = _select_chat_client(request, "jetbrains")
+    accounting = _cost_accounting(request) or DisabledCostAccounting()
+    max_tokens = _effective_max_tokens(params["max_tokens"], "jetbrains", resolved_config) or 4096
+    forecast_usage = _anthropic_forecast_usage(params["messages"], params["max_tokens"])
+
+    if params["stream"]:
+        ctx = accounting.reservation(
+            endpoint="chat",
+            model=params["model"],
+            forecast_usage=forecast_usage,
+            provider="jetbrains",
+        )
+        context = anthropic_request_context(
+            chat_client=chat_client,
+            resolved_config=resolved_config,
+            provider_model=provider_model,
+            accounting=accounting,
+            stream=True,
+        )
+        iterator = iter_anthropic_messages_sse(
+            registration=JETBRAINS_ANTHROPIC_MESSAGES_REGISTRATION,
+            context=context,
+            messages=copy.deepcopy(raw_payload["messages"]),
+            max_tokens=max_tokens,
+            optional_params=optional_params,
+        )
+        try:
+            async with ctx:
+                first = await anext(iterator, None)
+        except (CostBudgetExceeded, CostConfigError, CostSubsystemUnhealthy) as exc:
+            return _anthropic_cost_tracking_error_response(exc)
+        except VertexAPIError as exc:
+            return anthropic_error_response(
+                message=exc.message,
+                status_code=exc.status_code,
+                error_type=map_status_to_anthropic_error_type(exc.status_code),
+            )
+        except BaseException:
+            with suppress(Exception):
+                await iterator.aclose()
+            raise
+        if first is None:
+            with suppress(Exception):
+                await iterator.aclose()
+            return anthropic_error_response(
+                message="JetBrains returned an empty Anthropic Messages event stream.",
+                status_code=502,
+                error_type="api_error",
+            )
+
+        async def event_generator():
+            yield first
+            try:
+                async for chunk in iterator:
+                    yield chunk
+            except VertexAPIError as exc:
+                yield sse_event(
+                    {
+                        "type": "error",
+                        "error": {
+                            "type": map_status_to_anthropic_error_type(exc.status_code),
+                            "message": exc.message,
+                        },
+                    }
+                )
+
+        return _NativeStreamingResponse(
+            event_generator(),
+            iterator=iterator,
+            media_type="text/event-stream",
+        )
+
+    context = anthropic_request_context(
+        chat_client=chat_client,
+        resolved_config=resolved_config,
+        provider_model=provider_model,
+        accounting=accounting,
+        stream=False,
+    )
+    try:
+        async with accounting.reservation(
+            endpoint="chat",
+            model=params["model"],
+            forecast_usage=forecast_usage,
+            provider="jetbrains",
+        ):
+            result = await run_anthropic_messages(
+                registration=JETBRAINS_ANTHROPIC_MESSAGES_REGISTRATION,
+                context=context,
+                messages=copy.deepcopy(raw_payload["messages"]),
+                max_tokens=max_tokens,
+                optional_params=optional_params,
+            )
+            if not isinstance(result, dict):
+                raise VertexAPIError(
+                    502,
+                    "JetBrains returned a malformed Anthropic Messages payload.",
+                    code="bad_gateway",
+                )
+            return result
+    except (CostBudgetExceeded, CostConfigError, CostSubsystemUnhealthy) as exc:
+        return _anthropic_cost_tracking_error_response(exc)
+    except VertexAPIError as exc:
+        return anthropic_error_response(
+            message=exc.message,
+            status_code=exc.status_code,
+            error_type=map_status_to_anthropic_error_type(exc.status_code),
+        )
+
+
 @app.post("/v1/messages", response_model=None)
 async def create_anthropic_messages(
     request: Request,
     authorization: str | None = Header(default=None),
     x_api_key: str | None = Header(default=None, alias="x-api-key"),
-) -> JSONResponse | dict[str, Any]:
+) -> JSONResponse | StreamingResponse | dict[str, Any]:
     """Anthropic Messages ingress. Claude Code / Claude Desktop용 ingress이며,
     내부는 OpenAI-shape 파이프라인(registry 라우팅 + cost gate)을 그대로 탄다."""
     credential = None
@@ -2033,17 +2241,28 @@ async def create_anthropic_messages(
             status_code=400,
             error_type="invalid_request_error",
         )
+    legacy_params: dict[str, Any] | None = None
+    legacy_parse_error: AnthropicBadRequest | None = None
     try:
-        params = parse_anthropic_chat_params(raw_payload)
+        legacy_params = parse_anthropic_chat_params(raw_payload)
     except AnthropicBadRequest as exc:
+        legacy_parse_error = exc
+
+    model = raw_payload.get("model") if isinstance(raw_payload, dict) else None
+    if not isinstance(model, str) or not model:
+        message = legacy_parse_error.message if legacy_parse_error else "model must be a non-empty string."
         return anthropic_error_response(
-            message=exc.message, status_code=400, error_type="invalid_request_error"
+            message=message, status_code=400, error_type="invalid_request_error"
+        )
+    if legacy_parse_error is not None and not _could_use_native_anthropic_model(model):
+        return anthropic_error_response(
+            message=legacy_parse_error.message, status_code=400, error_type="invalid_request_error"
         )
 
     cfg: dict[str, Any] | None
     provider_model: str
-    if params["model"].startswith(OLLAMA_DYNAMIC_MODEL_PREFIX):
-        native = params["model"][len(OLLAMA_DYNAMIC_MODEL_PREFIX):].strip()
+    if model.startswith(OLLAMA_DYNAMIC_MODEL_PREFIX):
+        native = model[len(OLLAMA_DYNAMIC_MODEL_PREFIX):].strip()
         if not native:
             return anthropic_error_response(
                 message="Dynamic Ollama model must use the form 'ollama:<native-model>'.",
@@ -2052,8 +2271,8 @@ async def create_anthropic_messages(
             )
         cfg = {"provider": "ollama", "kind": "chat", "provider_model": native}
         provider_model = native
-    elif params["model"].startswith(OPENAI_COMPAT_DYNAMIC_MODEL_PREFIX):
-        native = params["model"][len(OPENAI_COMPAT_DYNAMIC_MODEL_PREFIX):].strip()
+    elif model.startswith(OPENAI_COMPAT_DYNAMIC_MODEL_PREFIX):
+        native = model[len(OPENAI_COMPAT_DYNAMIC_MODEL_PREFIX):].strip()
         if not native:
             return anthropic_error_response(
                 message="Dynamic compat model must use the form 'compat:<upstream-model>'.",
@@ -2072,16 +2291,16 @@ async def create_anthropic_messages(
         cfg["kind"] = "chat"
         cfg["provider_model"] = native
         provider_model = native
-    elif params["model"] not in _vertex_allowed_models() and params["model"] in (discovered := await request.app.state.junie_discovery.refresh() if params["model"].startswith(JETBRAINS_DYNAMIC_MODEL_PREFIX) else {}):
-        cfg = discovered[params["model"]]
+    elif model not in _vertex_allowed_models() and model in (discovered := await request.app.state.junie_discovery.refresh() if model.startswith(JETBRAINS_DYNAMIC_MODEL_PREFIX) else {}):
+        cfg = discovered[model]
         if cfg.get("protocol") is None:
             return anthropic_error_response(
                 message="The discovered JetBrains model has an unsupported protocol; configure an explicit registry entry.",
                 status_code=400, error_type="invalid_request_error",
             )
         provider_model = cfg["provider_model"]
-    elif params["model"] not in current_allowed_models() and params["model"].startswith(JETBRAINS_DYNAMIC_MODEL_PREFIX):
-        native = params["model"][len(JETBRAINS_DYNAMIC_MODEL_PREFIX):].strip()
+    elif model not in current_allowed_models() and model.startswith(JETBRAINS_DYNAMIC_MODEL_PREFIX):
+        native = model[len(JETBRAINS_DYNAMIC_MODEL_PREFIX):].strip()
         if not native:
             return anthropic_error_response(
                 message="Dynamic JetBrains model must use the form 'jetbrains:<native-model>'.",
@@ -2094,31 +2313,55 @@ async def create_anthropic_messages(
             "provider_model": native,
         }
         provider_model = native
-    elif params["model"] not in current_allowed_models():
+    elif model not in current_allowed_models():
         return anthropic_error_response(
-            message=f"The model '{params['model']}' does not exist.",
+            message=f"The model '{model}' does not exist.",
             status_code=404,
             error_type="not_found_error",
         )
     else:
-        cfg = _main_model_config(params["model"])
+        cfg = _main_model_config(model)
         if cfg and cfg.get("kind") != "chat":
             return anthropic_error_response(
-                message=f"The model '{params['model']}' is not a chat model.",
+                message=f"The model '{model}' is not a chat model.",
                 status_code=400,
                 error_type="invalid_request_error",
             )
-        provider_model = (cfg or {}).get("provider_model", params["model"])
+        provider_model = (cfg or {}).get("provider_model", model)
 
     provider = (cfg or {}).get("provider", "vertex")
-    try:
-        _validate_outgoing_messages(params["messages"], provider, cfg, provider_model)
-    except VertexAPIError as exc:
-        return anthropic_error_response(message=exc.message, status_code=400, error_type="invalid_request_error")
+    protocol: str | None = None
     if provider == "jetbrains":
         protocol = (cfg or {}).get("protocol") or infer_jetbrains_protocol(provider_model)
+    use_native_messages = (
+        litellm_native_messages_enabled()
+        and provider == "jetbrains"
+        and protocol == JETBRAINS_ANTHROPIC_PROTOCOL
+    )
+
+    if use_native_messages:
         try:
-            validate_jetbrains_messages(protocol, params["messages"])
+            params = parse_native_anthropic_messages_params(raw_payload)
+        except AnthropicBadRequest as exc:
+            return anthropic_error_response(
+                message=exc.message, status_code=400, error_type="invalid_request_error"
+            )
+    else:
+        if legacy_parse_error is not None or legacy_params is None:
+            message = legacy_parse_error.message if legacy_parse_error else "Invalid Anthropic Messages request."
+            return anthropic_error_response(
+                message=message, status_code=400, error_type="invalid_request_error"
+            )
+        params = legacy_params
+        try:
+            _validate_outgoing_messages(params["messages"], provider, cfg, provider_model)
+        except VertexAPIError as exc:
+            return anthropic_error_response(message=exc.message, status_code=400, error_type="invalid_request_error")
+
+    if provider == "jetbrains":
+        try:
+            if not use_native_messages:
+                validate_jetbrains_messages(protocol, params["messages"])
             validate_jetbrains_parameters(
                 protocol,
                 reasoning_effort=params["reasoning_effort"],
@@ -2142,6 +2385,15 @@ async def create_anthropic_messages(
         )
 
     accounting = _cost_accounting(request) or DisabledCostAccounting()
+
+    if use_native_messages:
+        return await _litellm_native_anthropic_messages_response(
+            request,
+            raw_payload,
+            params,
+            resolved_config=cfg,
+            provider_model=provider_model,
+        )
 
     if params["stream"]:
         ctx = accounting.reservation(
@@ -2406,19 +2658,6 @@ async def _responses_stream(
     )
 
 
-class _NativeResponsesStreamingResponse(StreamingResponse):
-    def __init__(self, content: Any, *, iterator: AsyncGenerator[bytes, None], **kwargs: Any) -> None:
-        super().__init__(content, **kwargs)
-        self._iterator = iterator
-
-    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        try:
-            await super().__call__(scope, receive, send)
-        finally:
-            with suppress(Exception):
-                await self._iterator.aclose()
-
-
 async def _litellm_native_responses_response(
     request: Request,
     raw_payload: dict[str, Any],
@@ -2537,7 +2776,7 @@ async def _litellm_native_responses_response(
                     "code": exc.code,
                 }})
 
-        return _NativeResponsesStreamingResponse(
+        return _NativeStreamingResponse(
             event_generator(),
             iterator=iterator,
             media_type="text/event-stream",
@@ -2601,7 +2840,7 @@ async def create_responses(
 
     state_cache = getattr(request.app.state, "conversation_state", None) or get_default_conversation_state_cache()
 
-    if litellm_codex_jetbrains_enabled() and isinstance(raw_payload, dict):
+    if litellm_native_responses_enabled() and isinstance(raw_payload, dict):
         native_model = raw_payload.get("model")
         native_model_name = native_model.strip() if isinstance(native_model, str) else ""
         static_native_cfg = _main_model_config(native_model_name) if native_model_name else None

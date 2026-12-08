@@ -7,11 +7,21 @@ OpenAI-shape 파이프라인으로 변환한다. 순수 함수만 두어 단위 
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
+import re
 import uuid
 from typing import Any
 
 from fastapi.responses import JSONResponse
+
+from openai_compatible_bridge.core.images import (
+    ALLOWED_MIME_TYPES,
+    MAX_IMAGE_BYTES,
+    MAX_IMAGES,
+    MAX_TOTAL_BYTES,
+)
 
 ANTHROPIC_VERSION = "2023-06-01"
 
@@ -289,6 +299,200 @@ def anthropic_tool_choice_to_openai(tool_choice: Any) -> str | dict[str, Any] | 
             raise AnthropicBadRequest("tool_choice of type tool requires a name.")
         return {"type": "function", "function": {"name": name}}
     raise AnthropicBadRequest(f"Unsupported tool_choice type: {choice_type!r}.")
+
+
+def _validate_native_image_block(
+    block: dict[str, Any],
+    *,
+    path: str,
+    image_state: dict[str, int],
+) -> None:
+    source = block.get("source")
+    if not isinstance(source, dict) or source.get("type") != "base64":
+        raise AnthropicBadRequest(f"{path}.source: only base64 image sources are supported.")
+    media_type = source.get("media_type")
+    data = source.get("data")
+    if not isinstance(media_type, str) or not isinstance(data, str) or not data:
+        raise AnthropicBadRequest(f"{path}.source requires media_type and data.")
+    if media_type.lower() not in ALLOWED_MIME_TYPES:
+        raise AnthropicBadRequest(
+            f"{path}.source.media_type must be one of: {', '.join(sorted(ALLOWED_MIME_TYPES))}."
+        )
+    compact_data = re.sub(r"\s+", "", data)
+    try:
+        decoded = base64.b64decode(compact_data, validate=True)
+    except (binascii.Error, ValueError):
+        raise AnthropicBadRequest(f"{path}.source.data is not valid base64.") from None
+    if not decoded:
+        raise AnthropicBadRequest(f"{path}.source.data is empty.")
+    if len(decoded) > MAX_IMAGE_BYTES:
+        raise AnthropicBadRequest(f"{path} exceeds {MAX_IMAGE_BYTES} decoded bytes.")
+    image_state["count"] += 1
+    if image_state["count"] > MAX_IMAGES:
+        raise AnthropicBadRequest(f"At most {MAX_IMAGES} images are accepted per request.")
+    image_state["bytes"] += len(decoded)
+    if image_state["bytes"] > MAX_TOTAL_BYTES:
+        raise AnthropicBadRequest(f"Total image bytes exceed {MAX_TOTAL_BYTES}.")
+
+
+def _validate_native_tool_result_content(
+    content: Any,
+    *,
+    path: str,
+    role: str,
+    image_state: dict[str, int],
+) -> None:
+    if content is None or isinstance(content, str):
+        return
+    if not isinstance(content, list):
+        raise AnthropicBadRequest(f"{path}.content must be a string or an array.")
+    for index, block in enumerate(content):
+        block_path = f"{path}.content[{index}]"
+        if not isinstance(block, dict):
+            raise AnthropicBadRequest(f"{block_path} must be an object.")
+        block_type = block.get("type")
+        if block_type == "text":
+            if not isinstance(block.get("text"), str):
+                raise AnthropicBadRequest(f"{block_path}.text must be a string.")
+        elif block_type == "image":
+            if role != "user":
+                raise AnthropicBadRequest(f"{block_path}: image requires user role.")
+            _validate_native_image_block(block, path=block_path, image_state=image_state)
+        elif isinstance(block.get("content"), (list, str)):
+            _validate_native_tool_result_content(
+                block.get("content"), path=block_path, role=role, image_state=image_state
+            )
+
+
+def validate_native_anthropic_messages(messages: Any) -> list[dict[str, Any]]:
+    """Validate the minimum Anthropic-native message contract without converting it."""
+    if not isinstance(messages, list) or not messages:
+        raise AnthropicBadRequest("messages must be a non-empty array.")
+    image_state = {"count": 0, "bytes": 0}
+    for index, message in enumerate(messages):
+        path = f"messages[{index}]"
+        if not isinstance(message, dict):
+            raise AnthropicBadRequest(f"{path} must be an object.")
+        role = message.get("role")
+        if role not in ("user", "assistant", "system"):
+            raise AnthropicBadRequest(f"{path}.role must be user, assistant, or system.")
+        content = message.get("content")
+        if isinstance(content, str):
+            continue
+        if not isinstance(content, list):
+            raise AnthropicBadRequest(f"{path}.content must be a string or an array.")
+        for block_index, block in enumerate(content):
+            block_path = f"{path}.content[{block_index}]"
+            if not isinstance(block, dict):
+                raise AnthropicBadRequest(f"{block_path} must be an object.")
+            block_type = block.get("type")
+            if block_type == "text":
+                if not isinstance(block.get("text"), str):
+                    raise AnthropicBadRequest(f"{block_path}.text must be a string.")
+            elif block_type == "image":
+                if role != "user":
+                    raise AnthropicBadRequest(f"{block_path}: image requires user role.")
+                _validate_native_image_block(block, path=block_path, image_state=image_state)
+            elif block_type == "tool_use":
+                if role != "assistant":
+                    raise AnthropicBadRequest(f"{block_path}: tool_use requires assistant role.")
+                if not isinstance(block.get("name"), str) or not block.get("name"):
+                    raise AnthropicBadRequest(f"{block_path}.name must be a non-empty string.")
+                if not isinstance(block.get("input", {}), dict):
+                    raise AnthropicBadRequest(f"{block_path}.input must be an object.")
+            elif block_type == "tool_result":
+                if role != "user":
+                    raise AnthropicBadRequest(f"{block_path}: tool_result requires user role.")
+                if not block.get("tool_use_id"):
+                    raise AnthropicBadRequest(f"{block_path}.tool_use_id is required.")
+                _validate_native_tool_result_content(
+                    block.get("content"), path=block_path, role=role, image_state=image_state
+                )
+            elif isinstance(block.get("content"), (list, str)):
+                _validate_native_tool_result_content(
+                    block.get("content"), path=block_path, role=role, image_state=image_state
+                )
+    return messages
+
+
+def _validate_native_system(system: Any) -> None:
+    if system is None or isinstance(system, str):
+        return
+    if not isinstance(system, list):
+        raise AnthropicBadRequest("system must be a string or a list of text blocks.")
+    for index, block in enumerate(system):
+        if not isinstance(block, dict):
+            raise AnthropicBadRequest(f"system[{index}] must be an object.")
+        if block.get("type") == "text" and not isinstance(block.get("text"), str):
+            raise AnthropicBadRequest(f"system[{index}].text must be a string.")
+
+
+def parse_native_anthropic_messages_params(payload: Any) -> dict[str, Any]:
+    """Validate Anthropic-native input while preserving provider-owned schema fields."""
+    if not isinstance(payload, dict):
+        raise AnthropicBadRequest("Request body must be a JSON object.")
+    model = payload.get("model")
+    if not isinstance(model, str) or not model:
+        raise AnthropicBadRequest("model must be a non-empty string.")
+    messages = validate_native_anthropic_messages(payload.get("messages"))
+    max_tokens = payload.get("max_tokens")
+    if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
+        raise AnthropicBadRequest("max_tokens must be a positive integer.")
+
+    _validate_native_system(payload.get("system"))
+
+    temperature = payload.get("temperature")
+    if temperature is not None and not isinstance(temperature, (int, float)):
+        raise AnthropicBadRequest("temperature must be a number.")
+    top_p = payload.get("top_p")
+    if top_p is not None and not isinstance(top_p, (int, float)):
+        raise AnthropicBadRequest("top_p must be a number.")
+    top_k = payload.get("top_k")
+    if top_k is not None and (isinstance(top_k, bool) or not isinstance(top_k, int)):
+        raise AnthropicBadRequest("top_k must be an integer.")
+    stop = payload.get("stop_sequences")
+    if stop is not None and not (
+        isinstance(stop, str) or (isinstance(stop, list) and all(isinstance(s, str) for s in stop))
+    ):
+        raise AnthropicBadRequest("stop_sequences must be a string or an array of strings.")
+
+    output_config = payload.get("output_config")
+    if output_config is not None and not isinstance(output_config, dict):
+        raise AnthropicBadRequest("output_config must be an object.")
+    reasoning_effort = (output_config or {}).get("effort")
+    if reasoning_effort is not None and (
+        not isinstance(reasoning_effort, str)
+        or reasoning_effort not in {"low", "medium", "high", "xhigh", "max"}
+    ):
+        raise AnthropicBadRequest(
+            "output_config.effort must be one of: low, medium, high, xhigh, max."
+        )
+
+    stream = payload.get("stream", False)
+    if not isinstance(stream, bool):
+        raise AnthropicBadRequest("stream must be a boolean.")
+    tools = payload.get("tools")
+    if tools is not None and (not isinstance(tools, list) or not all(isinstance(tool, dict) for tool in tools)):
+        raise AnthropicBadRequest("tools must be an array of objects.")
+    tool_choice = payload.get("tool_choice")
+    if tool_choice is not None and not isinstance(tool_choice, dict):
+        raise AnthropicBadRequest("tool_choice must be an object.")
+    thinking = payload.get("thinking")
+    if thinking is not None and not isinstance(thinking, dict):
+        raise AnthropicBadRequest("thinking must be an object.")
+
+    return {
+        "model": model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "top_p": top_p,
+        "reasoning_effort": reasoning_effort,
+        "stop": stop,
+        "stream": stream,
+        "tools": tools,
+        "tool_choice": tool_choice,
+    }
 
 
 def parse_anthropic_chat_params(payload: Any) -> dict[str, Any]:
