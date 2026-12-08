@@ -241,7 +241,7 @@ def _complex_kwargs() -> dict[str, Any]:
     }
 
 
-def test_litellm_chat_providers_foundry_csv_unknown_and_all_expansion(monkeypatch) -> None:
+def test_litellm_chat_providers_foundry_explicit_opt_in_and_all_exclusion(monkeypatch) -> None:
     monkeypatch.delenv("LITELLM_CHAT_PROVIDERS", raising=False)
     assert litellm_chat_providers() == frozenset()
     assert litellm_chat_provider_enabled("foundry") is False
@@ -255,7 +255,11 @@ def test_litellm_chat_providers_foundry_csv_unknown_and_all_expansion(monkeypatc
     assert litellm_chat_providers() == frozenset({"foundry"})
 
     monkeypatch.setenv("LITELLM_CHAT_PROVIDERS", "all")
-    assert litellm_chat_providers() == frozenset({"openai_compatible", "ollama", "vertex", "jetbrains", "foundry"})
+    assert litellm_chat_providers() == frozenset({"openai_compatible", "ollama", "vertex", "jetbrains"})
+    assert litellm_chat_provider_enabled("foundry") is False
+
+    monkeypatch.setenv("LITELLM_CHAT_PROVIDERS", "all,foundry")
+    assert litellm_chat_provider_enabled("foundry") is True
 
     monkeypatch.setenv("LITELLM_CHAT_PROVIDERS", "off")
     assert litellm_chat_providers() == frozenset()

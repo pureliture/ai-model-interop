@@ -52,27 +52,29 @@ _CHAT_PROVIDER_ALIASES = {
     "foundry": "foundry",
 }
 _IMPLEMENTED_LITELLM_CHAT_PROVIDERS = frozenset({"openai_compatible", "ollama", "vertex", "jetbrains", "foundry"})
+_ALL_LITELLM_CHAT_PROVIDERS = frozenset({"openai_compatible", "ollama", "vertex", "jetbrains"})
 _FLAG_FALSE_VALUES = {"0", "false", "no", "off"}
 
 
 def litellm_chat_providers() -> frozenset[str]:
     """Return canonical chat providers enabled for LiteLLM native dispatch.
 
-    `all` expands only to providers implemented in this build. Unknown or not-yet-
-    implemented CSV entries are ignored so a partial rollout never changes their
-    legacy route.
+    `all` expands only to providers approved for broad enablement. Unknown,
+    not-yet-implemented, or explicit-opt-in-only CSV entries never change their
+    legacy route unless named directly.
     """
     raw = os.getenv("LITELLM_CHAT_PROVIDERS", "").strip().lower()
     if not raw or raw in _FLAG_FALSE_VALUES:
         return frozenset()
     tokens = {token.strip() for token in raw.split(",") if token.strip()}
-    if "all" in tokens:
-        return _IMPLEMENTED_LITELLM_CHAT_PROVIDERS
-    return frozenset(
+    explicit = frozenset(
         canonical
         for token in tokens
         if (canonical := _CHAT_PROVIDER_ALIASES.get(token)) in _IMPLEMENTED_LITELLM_CHAT_PROVIDERS
     )
+    if "all" in tokens:
+        return _ALL_LITELLM_CHAT_PROVIDERS | ({"foundry"} if "foundry" in explicit else frozenset())
+    return explicit
 
 
 def litellm_chat_provider_enabled(provider: str) -> bool:

@@ -207,7 +207,7 @@ def test_litellm_chat_providers_flag_defaults_csv_all_and_off(monkeypatch) -> No
     assert not litellm_chat_provider_enabled("vertex")
 
     monkeypatch.setenv("LITELLM_CHAT_PROVIDERS", "all")
-    assert litellm_chat_providers() == frozenset({"openai_compatible", "ollama", "vertex", "jetbrains", "foundry"})
+    assert litellm_chat_providers() == frozenset({"openai_compatible", "ollama", "vertex", "jetbrains"})
     assert litellm_chat_provider_enabled("jetbrains")
 
     monkeypatch.setenv("LITELLM_CHAT_PROVIDERS", "off")
