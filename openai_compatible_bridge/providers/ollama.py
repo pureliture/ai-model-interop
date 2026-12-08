@@ -274,6 +274,100 @@ def _validate_json_schema_output(content: str, schema: dict[str, Any] | None) ->
         ) from exc
 
 
+def _postprocess_ollama_completion_payload(
+    data: dict[str, Any],
+    *,
+    output_schema: dict[str, Any] | None,
+) -> dict[str, Any]:
+    message = data.get("message", {}) if isinstance(data, dict) else {}
+    prompt_tokens = int(data.get("prompt_eval_count", 0) or 0)
+    completion_tokens = int(data.get("eval_count", 0) or 0)
+    content = _normalize_ollama_message_content(
+        message if isinstance(message, dict) else {},
+        completion_tokens=completion_tokens,
+    )
+    usage = {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+    }
+    try:
+        _validate_json_schema_output(content, output_schema)
+    except VertexAPIError as exc:
+        exc.raw = {"usage": usage}
+        raise
+    return {
+        "text": content,
+        "finish_reason": data.get("done_reason") or "stop",
+        "usage": usage,
+    }
+
+
+class OllamaStreamPostprocessor:
+    """Ollama native NDJSON chunk postprocessor shared by legacy and LiteLLM transport."""
+
+    def __init__(self, output_schema: dict[str, Any] | None) -> None:
+        self._output_schema = output_schema
+        self._think_stripper = _ThinkBlockStripper()
+        self._raw_content_chars = 0
+        self._normalized_content_chars = 0
+        self._thinking_chars = 0
+        self._buffered_schema_content: list[str] = []
+
+    def feed(self, data: dict[str, Any]) -> dict[str, Any] | None:
+        if not isinstance(data, dict):
+            return None
+        message = data.get("message", {})
+        delta_text = message.get("content", "") if isinstance(message, dict) else ""
+        delta_text = delta_text if isinstance(delta_text, str) else ""
+        delta_thinking = message.get("thinking", "") if isinstance(message, dict) else ""
+        delta_thinking = delta_thinking if isinstance(delta_thinking, str) else ""
+        self._raw_content_chars += len(delta_text)
+        self._thinking_chars += len(delta_thinking)
+        finish_reason = data.get("done_reason") if data.get("done") else None
+        usage = None
+        if data.get("done"):
+            delta_text = self._think_stripper.feed(delta_text) + self._think_stripper.finish()
+            prompt_tokens = int(data.get("prompt_eval_count", 0) or 0)
+            completion_tokens = int(data.get("eval_count", 0) or 0)
+            self._normalized_content_chars += len(delta_text)
+            if self._output_schema is not None:
+                self._buffered_schema_content.append(delta_text)
+                delta_text = "".join(self._buffered_schema_content)
+                _validate_json_schema_output(delta_text, self._output_schema)
+            _raise_if_empty_after_reasoning_normalization(
+                raw_content_chars=self._raw_content_chars,
+                normalized_content_chars=self._normalized_content_chars,
+                thinking_chars=self._thinking_chars,
+                completion_tokens=completion_tokens,
+            )
+            usage = {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            }
+        else:
+            delta_text = self._think_stripper.feed(delta_text)
+            self._normalized_content_chars += len(delta_text)
+            if self._output_schema is not None:
+                self._buffered_schema_content.append(delta_text)
+                delta_text = ""
+        return {
+            "delta_text": delta_text,
+            "finish_reason": finish_reason,
+            "usage": usage,
+        }
+
+    def feed_line(self, line: str) -> dict[str, Any] | None:
+        if not line:
+            return None
+        try:
+            data = json.loads(line)
+        except (TypeError, ValueError):
+            return None
+        return self.feed(data)
+
+
 class OllamaChatClient:
     provider_name = "ollama"
 
@@ -354,28 +448,7 @@ class OllamaChatClient:
         except Exception as exc:
             raise VertexAPIError(502, f"Invalid JSON from Ollama: {exc}", code="bad_gateway") from exc
 
-        message = data.get("message", {}) if isinstance(data, dict) else {}
-        prompt_tokens = int(data.get("prompt_eval_count", 0) or 0)
-        completion_tokens = int(data.get("eval_count", 0) or 0)
-        content = _normalize_ollama_message_content(
-            message if isinstance(message, dict) else {},
-            completion_tokens=completion_tokens,
-        )
-        usage = {
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": prompt_tokens + completion_tokens,
-        }
-        try:
-            _validate_json_schema_output(content, output_schema)
-        except VertexAPIError as exc:
-            exc.raw = {"usage": usage}
-            raise
-        return {
-            "text": content,
-            "finish_reason": data.get("done_reason") or "stop",
-            "usage": usage,
-        }
+        return _postprocess_ollama_completion_payload(data, output_schema=output_schema)
 
     async def stream_chat(
         self,
@@ -433,58 +506,10 @@ class OllamaChatClient:
                     pass
                 raise VertexAPIError(resp.status_code, "Ollama request failed", code=str(resp.status_code))
 
-            think_stripper = _ThinkBlockStripper()
-            raw_content_chars = 0
-            normalized_content_chars = 0
-            thinking_chars = 0
-            buffered_schema_content: list[str] = []
+            postprocessor = OllamaStreamPostprocessor(output_schema)
             async for line in resp.aiter_lines():
-                if not line:
-                    continue
-                try:
-                    data = json.loads(line)
-                except (TypeError, ValueError):
-                    continue
-
-                message = data.get("message", {}) if isinstance(data, dict) else {}
-                delta_text = message.get("content", "") if isinstance(message, dict) else ""
-                delta_text = delta_text if isinstance(delta_text, str) else ""
-                delta_thinking = message.get("thinking", "") if isinstance(message, dict) else ""
-                delta_thinking = delta_thinking if isinstance(delta_thinking, str) else ""
-                raw_content_chars += len(delta_text)
-                thinking_chars += len(delta_thinking)
-                finish_reason = data.get("done_reason") if data.get("done") else None
-                usage = None
-                if data.get("done"):
-                    delta_text = think_stripper.feed(delta_text) + think_stripper.finish()
-                    prompt_tokens = int(data.get("prompt_eval_count", 0) or 0)
-                    completion_tokens = int(data.get("eval_count", 0) or 0)
-                    normalized_content_chars += len(delta_text)
-                    if output_schema is not None:
-                        buffered_schema_content.append(delta_text)
-                        delta_text = "".join(buffered_schema_content)
-                        _validate_json_schema_output(delta_text, output_schema)
-                    _raise_if_empty_after_reasoning_normalization(
-                        raw_content_chars=raw_content_chars,
-                        normalized_content_chars=normalized_content_chars,
-                        thinking_chars=thinking_chars,
-                        completion_tokens=completion_tokens,
-                    )
-                    usage = {
-                        "prompt_tokens": prompt_tokens,
-                        "completion_tokens": completion_tokens,
-                        "total_tokens": prompt_tokens + completion_tokens,
-                    }
-                else:
-                    delta_text = think_stripper.feed(delta_text)
-                    normalized_content_chars += len(delta_text)
-                    if output_schema is not None:
-                        buffered_schema_content.append(delta_text)
-                        delta_text = ""
-                yield {
-                    "delta_text": delta_text,
-                    "finish_reason": finish_reason,
-                    "usage": usage,
-                }
+                event = postprocessor.feed_line(line)
+                if event is not None:
+                    yield event
         finally:
             await stream_ctx.__aexit__(None, None, None)

@@ -116,17 +116,17 @@ def test_litellm_chat_providers_csv_alias_and_all_precedence(monkeypatch) -> Non
     assert litellm_chat_provider_enabled("ollama") is False
 
     monkeypatch.setenv("LITELLM_CHAT_PROVIDERS", "ollama,openai_compatible,vertex")
-    assert litellm_chat_providers() == frozenset({"openai_compatible"})
-    assert litellm_chat_provider_enabled("ollama") is False
+    assert litellm_chat_providers() == frozenset({"openai_compatible", "ollama"})
+    assert litellm_chat_provider_enabled("ollama") is True
     assert litellm_chat_provider_enabled("vertex") is False
 
     monkeypatch.setenv("LITELLM_CHAT_PROVIDERS", "all")
-    assert litellm_chat_providers() == frozenset({"openai_compatible"})
+    assert litellm_chat_providers() == frozenset({"openai_compatible", "ollama"})
     assert litellm_chat_provider_enabled("openai_compat") is True
-    assert litellm_chat_provider_enabled("ollama") is False
+    assert litellm_chat_provider_enabled("ollama") is True
 
     monkeypatch.setenv("LITELLM_CHAT_PROVIDERS", "openai_compat,all")
-    assert litellm_chat_providers() == frozenset({"openai_compatible"})
+    assert litellm_chat_providers() == frozenset({"openai_compatible", "ollama"})
 
 
 def test_native_nonstream_wire_auth_headers_ssrf_boundary_usage_and_response(monkeypatch) -> None:
