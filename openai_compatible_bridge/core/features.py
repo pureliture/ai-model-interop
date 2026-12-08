@@ -29,3 +29,36 @@ def litellm_native_messages_enabled() -> bool:
     """Delegate direct Anthropic Messages traffic to LiteLLM native passthrough."""
     raw = os.getenv("LITELLM_NATIVE_MESSAGES", "0").strip().lower()
     return raw in {"1", "true", "yes", "on"}
+
+
+_CHAT_PROVIDER_ALIASES = {
+    "openai_compat": "openai_compatible",
+    "openai_compatible": "openai_compatible",
+}
+_IMPLEMENTED_LITELLM_CHAT_PROVIDERS = frozenset({"openai_compatible"})
+_FLAG_FALSE_VALUES = {"0", "false", "no", "off"}
+
+
+def litellm_chat_providers() -> frozenset[str]:
+    """Return canonical chat providers enabled for LiteLLM native dispatch.
+
+    `all` expands only to providers implemented in this build. Unknown or not-yet-
+    implemented CSV entries are ignored so a partial rollout never changes their
+    legacy route.
+    """
+    raw = os.getenv("LITELLM_CHAT_PROVIDERS", "").strip().lower()
+    if not raw or raw in _FLAG_FALSE_VALUES:
+        return frozenset()
+    tokens = {token.strip() for token in raw.split(",") if token.strip()}
+    if "all" in tokens:
+        return _IMPLEMENTED_LITELLM_CHAT_PROVIDERS
+    return frozenset(
+        canonical
+        for token in tokens
+        if (canonical := _CHAT_PROVIDER_ALIASES.get(token)) in _IMPLEMENTED_LITELLM_CHAT_PROVIDERS
+    )
+
+
+def litellm_chat_provider_enabled(provider: str) -> bool:
+    canonical = _CHAT_PROVIDER_ALIASES.get(provider.strip().lower(), provider.strip().lower())
+    return canonical in litellm_chat_providers()

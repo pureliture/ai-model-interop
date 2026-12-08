@@ -56,6 +56,7 @@ from openai_compatible_bridge.responses_ingress import (
 )
 from openai_compatible_bridge.core.async_cost import AsyncCostAccounting, build_async_cost_accounting
 from openai_compatible_bridge.core.features import (
+    litellm_chat_provider_enabled,
     litellm_native_messages_enabled,
     litellm_native_responses_enabled,
 )
@@ -1764,6 +1765,13 @@ async def create_chat_completions(
     messages = [_normalize_chat_message(m) for m in payload.messages]
 
     accounting = _cost_accounting(request) or DisabledCostAccounting()
+    if provider in {"openai_compat", "openai_compatible"} and litellm_chat_provider_enabled(provider):
+        from openai_compatible_bridge.litellm_chat import NativeOpenAICompatibleChatClient
+
+        chat_client = NativeOpenAICompatibleChatClient(
+            upstream_client=chat_client,
+            accounting=accounting,
+        )
 
     # 스트리밍 경로: StreamingResponse가 반환된 뒤 event_generator가 소비되므로
     # outer async with 가 generator 실행 전에 닫혀버린다.
