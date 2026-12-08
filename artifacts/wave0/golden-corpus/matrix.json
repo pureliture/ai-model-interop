@@ -1,0 +1,174 @@
+{
+  "schema": "wave0-golden-matrix/v1",
+  "generated_at": "2026-12-08T07:51:23.778148Z",
+  "case_count": 17,
+  "required_provider_transport_coverage": {
+    "jetbrains": [
+      "openai_responses",
+      "anthropic_messages",
+      "xai_responses",
+      "google_generate_content"
+    ],
+    "foundry": [
+      "openai_chat_completions",
+      "openai_responses",
+      "xai_responses",
+      "anthropic_messages",
+      "google_generate_content"
+    ],
+    "vertex": [
+      "google_generate_content",
+      "openapiChatCompletions",
+      "predict",
+      "embedContent",
+      "discoveryengine_rank_global"
+    ],
+    "ollama": [
+      "ollama_chat"
+    ],
+    "openai_compatible": [
+      "openai_chat_completions"
+    ],
+    "xai_transport": [
+      "xai_responses"
+    ]
+  },
+  "cases": [
+    {
+      "case_id": "jetbrains-openai-responses-native-nonstream",
+      "endpoint": "/v1/responses",
+      "provider": "jetbrains",
+      "transport_target": "openai_responses",
+      "stream": false,
+      "path": "cases/jetbrains-openai-responses-native-nonstream.json"
+    },
+    {
+      "case_id": "jetbrains-openai-responses-native-stream",
+      "endpoint": "/v1/responses",
+      "provider": "jetbrains",
+      "transport_target": "openai_responses",
+      "stream": true,
+      "path": "cases/jetbrains-openai-responses-native-stream.json"
+    },
+    {
+      "case_id": "jetbrains-anthropic-messages",
+      "endpoint": "/v1/messages",
+      "provider": "jetbrains",
+      "transport_target": "anthropic_messages",
+      "stream": false,
+      "path": "cases/jetbrains-anthropic-messages.json"
+    },
+    {
+      "case_id": "jetbrains-xai-responses",
+      "endpoint": "/v1/chat/completions",
+      "provider": "jetbrains",
+      "transport_target": "xai_responses",
+      "stream": false,
+      "path": "cases/jetbrains-xai-responses.json"
+    },
+    {
+      "case_id": "jetbrains-google-generate-content",
+      "endpoint": "/v1/chat/completions",
+      "provider": "jetbrains",
+      "transport_target": "google_generate_content",
+      "stream": false,
+      "path": "cases/jetbrains-google-generate-content.json"
+    },
+    {
+      "case_id": "foundry-openai-chat-completions",
+      "endpoint": "/v1/chat/completions",
+      "provider": "foundry",
+      "transport_target": "openai_chat_completions",
+      "stream": false,
+      "path": "cases/foundry-openai-chat-completions.json"
+    },
+    {
+      "case_id": "foundry-openai-responses",
+      "endpoint": "/v1/chat/completions",
+      "provider": "foundry",
+      "transport_target": "openai_responses",
+      "stream": false,
+      "path": "cases/foundry-openai-responses.json"
+    },
+    {
+      "case_id": "foundry-xai-responses",
+      "endpoint": "/v1/chat/completions",
+      "provider": "foundry",
+      "transport_target": "xai_responses",
+      "stream": false,
+      "path": "cases/foundry-xai-responses.json"
+    },
+    {
+      "case_id": "foundry-anthropic-messages",
+      "endpoint": "/v1/chat/completions",
+      "provider": "foundry",
+      "transport_target": "anthropic_messages",
+      "stream": false,
+      "path": "cases/foundry-anthropic-messages.json"
+    },
+    {
+      "case_id": "foundry-google-generate-content",
+      "endpoint": "/v1/chat/completions",
+      "provider": "foundry",
+      "transport_target": "google_generate_content",
+      "stream": false,
+      "path": "cases/foundry-google-generate-content.json"
+    },
+    {
+      "case_id": "vertex-google-generate-content",
+      "endpoint": "/v1/chat/completions",
+      "provider": "vertex",
+      "transport_target": "google_generate_content",
+      "stream": false,
+      "path": "cases/vertex-google-generate-content.json"
+    },
+    {
+      "case_id": "vertex-openapi-chat-completions",
+      "endpoint": "/v1/chat/completions",
+      "provider": "vertex",
+      "transport_target": "openapiChatCompletions",
+      "stream": false,
+      "path": "cases/vertex-openapi-chat-completions.json"
+    },
+    {
+      "case_id": "vertex-embedding-predict",
+      "endpoint": "/v1/embeddings",
+      "provider": "vertex",
+      "transport_target": "predict",
+      "stream": false,
+      "path": "cases/vertex-embedding-predict.json"
+    },
+    {
+      "case_id": "vertex-embedding-embedcontent",
+      "endpoint": "/v1/embeddings",
+      "provider": "vertex",
+      "transport_target": "embedContent",
+      "stream": false,
+      "path": "cases/vertex-embedding-embedcontent.json"
+    },
+    {
+      "case_id": "vertex-rerank-global",
+      "endpoint": "/v1/rerank",
+      "provider": "vertex",
+      "transport_target": "discoveryengine_rank_global",
+      "stream": false,
+      "path": "cases/vertex-rerank-global.json"
+    },
+    {
+      "case_id": "ollama-chat",
+      "endpoint": "/v1/chat/completions",
+      "provider": "ollama",
+      "transport_target": "ollama_chat",
+      "stream": false,
+      "path": "cases/ollama-chat.json"
+    },
+    {
+      "case_id": "openai-compatible-chat",
+      "endpoint": "/v1/chat/completions",
+      "provider": "openai_compatible",
+      "transport_target": "openai_chat_completions",
+      "stream": false,
+      "path": "cases/openai-compatible-chat.json"
+    }
+  ]
+}

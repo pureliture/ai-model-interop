@@ -1,0 +1,103 @@
+{
+  "schema": "wave0-golden-wire-case/v1",
+  "case_id": "jetbrains-anthropic-messages",
+  "endpoint": "/v1/messages",
+  "provider": "jetbrains",
+  "transport_target": "anthropic_messages",
+  "litellm_provider": "anthropic",
+  "baseline": "current mock/fixture behavior at origin/main cca0109d; no live upstream call",
+  "public_request": {
+    "model": "jetbrains:claude-sonnet-5",
+    "max_tokens": 64,
+    "messages": [
+      {
+        "role": "user",
+        "content": "hello"
+      }
+    ],
+    "thinking": {
+      "type": "adaptive"
+    },
+    "output_config": {
+      "effort": "high"
+    }
+  },
+  "expected_upstream_request": {
+    "method": "POST",
+    "url_path": "/v1/messages",
+    "headers": {
+      "Authorization": "Bearer <redacted>",
+      "Grazie-Agent": "<configured-grazie-agent>",
+      "X-LLM-Model": "anthropic",
+      "X-Keep-Path": "true",
+      "anthropic-version": "2023-06-01",
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "model": "claude-sonnet-5",
+      "messages": [
+        {
+          "role": "user",
+          "content": "hello"
+        }
+      ],
+      "max_tokens": 64,
+      "stream": false,
+      "thinking": {
+        "type": "adaptive"
+      },
+      "output_config": {
+        "effort": "high"
+      }
+    }
+  },
+  "upstream_response": {
+    "status": 200,
+    "body": {
+      "id": "msg_golden",
+      "type": "message",
+      "role": "assistant",
+      "model": "claude-sonnet-5",
+      "content": [
+        {
+          "type": "text",
+          "text": "hello"
+        }
+      ],
+      "stop_reason": "end_turn",
+      "usage": {
+        "input_tokens": 9,
+        "output_tokens": 4
+      }
+    }
+  },
+  "error_contract": {
+    "upstream_example": {
+      "status": 401,
+      "type": "authentication_error",
+      "code": "provider_auth_error",
+      "param": null
+    },
+    "pre_stream": "return JSON error in the ingress shape with the same public status/type/code/param contract; redact bearer/JWT/api keys from message and code",
+    "mid_stream": "not exercised by this case; covered by streaming cases",
+    "redaction": "token values must be redacted and must never appear in artifacts, logs, error message, or error code"
+  },
+  "usage_event": {
+    "upstream": "message_start input/cache counters + message_delta output_tokens",
+    "bridge_event": "message_delta usage; missing terminal usage is not fabricated"
+  },
+  "cancellation_behavior": {
+    "client_disconnect": "request task cancellation closes the per-request client/connection and does not record success",
+    "upstream_cancel": "timeout/connect/read errors map to provider timeout/connection error contract",
+    "terminal_missing": "not applicable to non-streaming JSON",
+    "resource_cleanup": "response body is consumed or closed before client close; admission reservation is finalized once"
+  },
+  "stream": false,
+  "evidence": [
+    "tests/test_jetbrains_reasoning.py::test_anthropic_reasoning_body_includes_effort_and_thinking_blocks"
+  ],
+  "parity_status": "baseline_recorded; LiteLLM parity pending Wave 1/2/3 implementation",
+  "notes": [
+    "direct native ownership matrix: bridge validates policy/auth/errors; LiteLLM owns Anthropic serialization only after parity"
+  ]
+}

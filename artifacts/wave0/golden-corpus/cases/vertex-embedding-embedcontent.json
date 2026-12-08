@@ -1,0 +1,71 @@
+{
+  "schema": "wave0-golden-wire-case/v1",
+  "case_id": "vertex-embedding-embedcontent",
+  "endpoint": "/v1/embeddings",
+  "provider": "vertex",
+  "transport_target": "embedContent",
+  "litellm_provider": "custom_keep",
+  "baseline": "current mock/fixture behavior at origin/main cca0109d; no live upstream call",
+  "public_request": {
+    "model": "gemini-embedding-2",
+    "input": "hello"
+  },
+  "expected_upstream_request": {
+    "method": "POST",
+    "url_template": "/v1/projects/{project}/locations/global/publishers/google/models/{model}:embedContent",
+    "headers": {
+      "Authorization": "Bearer <redacted-google-adc-token>",
+      "Content-Type": "application/json"
+    },
+    "body": {
+      "content": {
+        "parts": [
+          {
+            "text": "hello"
+          }
+        ]
+      },
+      "taskType": "RETRIEVAL_DOCUMENT"
+    }
+  },
+  "upstream_response": {
+    "status": 200,
+    "body": {
+      "embedding": {
+        "values": [
+          0.1,
+          0.2
+        ]
+      }
+    }
+  },
+  "error_contract": {
+    "upstream_example": {
+      "status": 429,
+      "type": "rate_limit_error",
+      "code": "rate_limit_error",
+      "param": null
+    },
+    "pre_stream": "return JSON error in the ingress shape with the same public status/type/code/param contract; redact bearer/JWT/api keys from message and code",
+    "mid_stream": "not exercised by this case; covered by streaming cases",
+    "redaction": "token values must be redacted and must never appear in artifacts, logs, error message, or error code"
+  },
+  "usage_event": {
+    "upstream": "no per-instance token usage contract in Vertex response",
+    "bridge_event": "embedding metering uses request/response accounting, not fabricated upstream usage"
+  },
+  "cancellation_behavior": {
+    "client_disconnect": "request task cancellation closes the per-request client/connection and does not record success",
+    "upstream_cancel": "timeout/connect/read errors map to provider timeout/connection error contract",
+    "terminal_missing": "not applicable to non-streaming JSON",
+    "resource_cleanup": "response body is consumed or closed before client close; admission reservation is finalized once"
+  },
+  "stream": false,
+  "evidence": [
+    "tests/test_wrapper.py embedContent unit tests"
+  ],
+  "parity_status": "baseline_recorded; LiteLLM parity pending Wave 1/2/3 implementation",
+  "notes": [
+    "regional prefix is absent for embedContent global endpoint"
+  ]
+}
