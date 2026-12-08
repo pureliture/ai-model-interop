@@ -11,7 +11,7 @@ from openai_compatible_bridge.core.cost_tracking import (
     DisabledCostAccounting,
     NormalizedUsage,
 )
-from openai_compatible_bridge.litellm_responses import _before_attempt
+from openai_compatible_bridge.core.litellm_http import before_metered_attempt
 from test_wave0_spike_helpers import run_async
 
 
@@ -42,7 +42,7 @@ def test_cost_tracking_disabled_is_default_and_native_path_bypasses_jetbrains_wi
     assert accounting.readiness()["healthy"] is True
 
     async def scenario():
-        assert await _before_attempt(accounting) is None
+        assert await before_metered_attempt(accounting, "jetbrains") is None
 
     run_async(scenario())
 
@@ -85,16 +85,26 @@ def test_unknown_provider_classification_fails_closed(tmp_path):
     run_async(scenario())
 
 
-def test_current_code_has_no_product_default_jetbrains_subscription_classification(tmp_path):
-    """Pinned gap: enabled cost tracking without operator billing config rejects JetBrains."""
+@pytest.mark.parametrize(
+    "billing_json",
+    [None, "", "{}", "not-json", '{"jetbrains":123}'],
+    ids=["missing", "empty-string", "empty-object", "malformed", "invalid-classification"],
+)
+def test_jetbrains_product_default_bypasses_cost_admission_without_503(tmp_path, billing_json):
+    """Enabled cost tracking must not turn absent/invalid operator billing config into a JetBrains 503."""
 
-    accounting = build_async_cost_accounting(_enabled_env(tmp_path, {"vertex": "metered"}))
+    env = _enabled_env(tmp_path, {"vertex": "metered"})
+    if billing_json is None:
+        env.pop("COST_PROVIDER_BILLING_JSON")
+    else:
+        env["COST_PROVIDER_BILLING_JSON"] = billing_json
+    accounting = build_async_cost_accounting(env)
     assert isinstance(accounting, AsyncCostAccounting)
 
     async def scenario():
         try:
-            with pytest.raises(CostConfigError, match="provider='jetbrains'"):
-                await accounting.before_attempt("jetbrains")
+            assert accounting.billing["jetbrains"] == "subscription"
+            assert await before_metered_attempt(accounting, "jetbrains") is None
         finally:
             await accounting.aclose()
 

@@ -2,7 +2,9 @@
 
 실행 환경: `uv run --frozen pytest tests/test_wave0_*.py -q`, mock transport only. 실제 Grazie/Foundry/Vertex/Ollama/astra 호출 없음. 비밀 값은 모두 placeholder다.
 
-현재 테스트 결과: **29 passed**. 경고는 LiteLLM/Pydantic 스키마 경고이며 spike 판정을 바꾸지 않는다.
+현재 테스트 결과: 통합된 `tests/test_wave0_*.py` 기준 **82 passed**, CI-equivalent offline suite 기준 **1218 passed**다. 경고는 LiteLLM/Pydantic 스키마 경고이며 spike 판정을 바꾸지 않는다.
+
+이 문서는 PR #85(code harness/registry)와 PR #86(evidence baseline)을 main에 merge한 뒤에도 LiteLLM 1.111.1 자체의 spike 판정이 유지되는지 확인한 결과다. PR #85는 공용 harness/registry와 Cost C product default를 구현했지만, 아래 LiteLLM intrinsic gap들은 그대로다.
 
 ## 한 줄 판정
 
@@ -123,11 +125,11 @@ Section 1.5 matrix 전체가 충족되지 않는다. 특히 embedding은 명확�
 
 ### 설계상 주의
 
-LiteLLM native Responses registered stream은 caller에게 parsed event object를 반환한다. byte-preserving proxy는 LiteLLM 반환 stream을 그대로 쓰는 대신, 현재 브리지처럼 custom handler가 보관한 raw `httpx.Response`를 `_ObservedStreamingResponse`로 읽어야 한다.
+LiteLLM native Responses registered stream은 caller에게 parsed event object를 반환한다. byte-preserving proxy는 LiteLLM 반환 stream을 그대로 쓰는 대신, PR #85의 `openai_compatible_bridge.core.litellm_http`처럼 custom handler가 보관한 raw `httpx.Response`를 공용 `_ObservedStreamingResponse`로 읽어야 한다.
 
 ### 결론
 
-현재 bridge-owned observer 책임 분리는 요구사항을 만족한다. Spike D는 **PASS**다.
+현재 main의 shared bridge-owned observer 책임 분리는 요구사항을 만족한다. Spike D는 **PASS**다.
 
 ---
 

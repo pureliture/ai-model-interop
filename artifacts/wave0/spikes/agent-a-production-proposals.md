@@ -1,171 +1,124 @@
-# Agent A용 production 변경 제안 — Wave 0 spike 결과
+# Agent A용 production 변경 제안 — PR #85 통합 후 갱신
 
-이 문서는 제안서다. 이번 worktree에서 production code는 수정하지 않았다.
+이 문서는 제안서다. 본 branch에서는 production code를 수정하지 않았다. PR #85 merge 이후 초기 spike 제안 중 일부는 이미 production에 반영됐으므로, 아래에서 **반영됨 / 부분 반영 / 미해결**을 구분한다.
 
-## 1. Provider-specific LiteLLM HTTP client/auth hook 도입
+## 상태 요약
 
-### 근거
+| 제안 영역 | 상태 | 현재 판단 |
+|---|---|---|
+| provider-neutral LiteLLM HTTP harness | **부분 반영** | `core/litellm_http.py`의 `MeteredLiteLLMHTTPHandler`, `strip_headers`, `before_metered_attempt`, `_ObservedStreamingResponse`가 main에 있다. 현재는 JetBrains OpenAI Responses registration 중심이다. |
+| central model/provider registry | **부분 반영** | `core/litellm_registry.py`와 JetBrains OpenAI Responses registration이 있다. Anthropic native, Google proxy, embedding/rerank 등 나머지 provider는 확장 필요하다. |
+| JetBrains cost subscription 기본값 | **반영됨** | `core/cost_policy.py`의 product default가 main에 있다. 추가 제안 불필요. |
+| Anthropic adaptive thinking registration | **미해결** | LiteLLM 미등록 커스텀 모델명은 여전히 `thinking`/`output_config`를 유실한다. |
+| Anthropic streaming dependency/route | **미해결** | LiteLLM 1.111.1 base env에서는 streaming이 `orjson`/`backoff` optional chain에 막힌다. |
+| embedding client propagation | **미해결** | LiteLLM pinned source의 async embedding 호출들은 여전히 `client`를 버린다. |
+| forced OpenAI chat-completions adapter | **미해결** | bare `AsyncHTTPHandler`로 transport에 도달하지 못한다. Wave 3 이전 범위에 넣지 않아야 한다. |
+| tool/namespace parity | **미해결** | LiteLLM machinery는 있으나 namespaced `tool_choice`와 legacy collision-safe alias parity가 실패다. |
+| Vertex rerank global-only | **미해결/계약 명시 필요** | custom client는 통하지만 URL은 `locations/global` hardcoded다. |
 
-- Anthropic native messages는 `use_bearer_for_custom_base=True`를 무시하고 `x-api-key`를 유지한다.
-- Gemini는 기본적으로 `x-goog-api-key`를 보낸다.
-- mock evidence에서는 custom `AsyncHTTPHandler` request hook으로 두 헤더를 안전하게 재작성할 수 있었다.
+## 1. Provider-specific auth hook — 부분 반영, multi-provider 확장 필요
 
-### 제안
+PR #85는 공용 harness를 추가했다.
 
-`openai_compatible_bridge/core/litellm_clients.py`(신규) 또는 동등한 모듈에 provider-specific hook factory를 둔다.
+- `strip_headers(headers, names)`가 `authorization`, `x-api-key`, `x-goog-api-key`를 case-insensitive로 제거한다.
+- `MeteredLiteLLMHTTPHandler`가 request hook에서 provider별 strip과 cost admission을 수행한다.
+- JetBrains OpenAI Responses auth hook은 Bearer 여부에 따라 stale auth header를 제거한다.
 
-필수 invariant:
+남은 production 작업:
 
-- Anthropic/JetBrains messages:
-  - outbound `x-api-key` 제거
-  - `Authorization: Bearer <jwt>` 주입
-  - 기존 JWT/secret는 로그/예외에 출력하지 않음
-- Google proxy:
-  - outbound `x-goog-api-key` 제거
-  - `Authorization: Bearer <jwt>` 주입
-  - `X-Free-Google-Api` 제품 정책 값 주입
-- hook은 transport 생성이나 retry ownership을 가져가지 않는다.
+1. 이 harness를 Anthropic native와 Google proxy registration에도 재사용한다.
+2. provider별 required injected headers를 registry의 `LiteLLMAuthMaterial` 계약으로 명시한다.
+   - Anthropic/JetBrains: outbound `x-api-key` 제거 후 Bearer JWT
+   - Google proxy: outbound `x-goog-api-key` 제거 후 Bearer JWT + `X-Free-Google-Api`
+3. secret는 로그/예외에 출력하지 않는다.
 
-테스트는 이번 Wave 0 mock harness를 golden wire-contract test로 승격할 수 있다.
+## 2. Anthropic adaptive thinking registration — 여전히 필요
 
-## 2. Anthropic custom model registration/dispatch alias
+Spike A evidence는 그대로다.
 
-### 근거
+- 등록된 Claude 4.7/5 계열 이름은 adaptive thinking과 `output_config.effort`가 보존됐다.
+- 미등록 `anthropic/claude-jetbrains-custom-sonnet`는 두 필드가 모두 drop됐다.
 
-미등록 모델명 `anthropic/claude-jetbrains-custom-sonnet`는 `thinking`/`output_config`가 wire에서 제거됐다. 등록된 Claude 4.7/5 계열 이름은 adaptive thinking이 보존됐다.
+제안:
 
-### 제안
+- Anthropic native registration을 `LiteLLMEndpointRegistry`에 추가할 때 upstream real model name과 bridge dispatch model을 분리한다.
+- registration metadata에 `supports_adaptive_thinking`을 명시한다.
+- JetBrains가 노출하는 임의 public model명을 그대로 LiteLLM 모델명으로 사용하지 않는다.
 
-JetBrains upstream model명을 LiteLLM에 그대로 노출하지 말고, bridge-owned dispatch model을 중앙 registry에 등록한다.
+## 3. Anthropic streaming dependency/route — hard blocker 유지
 
-최소 metadata 요구사항:
+현재도 LiteLLM streaming route는 base dependency만으로 실패한다.
 
-- provider/mode
-- adaptive thinking capability
-- native streaming capability(해당 route인 경우)
-- supported endpoints
-- upstream real model name 매핑
+- 첫 failure: `ModuleNotFoundError: orjson`
+- `orjson`을 shim하면 다음으로 `backoff` 부재가 드러남
 
-등록은 process-global mutable state이므로 idempotent하고 provider/model 충돌이 없는 이름 규칙이어야 한다.
+제안은 둘 중 하나를 명시적으로 결정하는 것이다.
 
-## 3. Anthropic native streaming dependency/route 결정
+1. 최소 dependency closure를 감사해 `orjson`, `backoff` 등 필요한 것만 추가한다. `litellm[proxy]` 전체 추가는 비권장.
+2. LiteLLM streaming iterator import chain에 의존하지 않고, PR #85의 `_ObservedStreamingResponse`가 raw `httpx.Response`를 읽는 구조를 유지한다.
 
-### 근거
+어떤 경우든 `message_start`/`message_delta` usage, missing usage, malformed event, disconnect/cancellation golden test가 필요하다.
 
-`litellm.anthropic_messages(..., stream=True)`는 mock transport 도달 전 `ModuleNotFoundError: orjson`으로 실패한다. 조사 중 `orjson` shim 다음에는 `backoff` 부재도 드러났다. 이는 streaming usage 수집의 hard blocker다.
+## 4. Central registry — 반영됐지만 확장 필요
 
-### 제안
+PR #85의 registry는 이미 다음을 제공한다.
 
-둘 중 하나를 명시적으로 결정한다.
+- bridge-local `bridge-*` dispatch model namespace
+- `supported_endpoints`, `native_streaming`, `supports_adaptive_thinking` metadata
+- idempotent model registration/reload recovery
+- provider별 auth/client/error/cost policy attachment
 
-1. dependency route:
-   - `orjson`, `backoff` 및 나머지 import closure를 감사해 필요 최소 dependency만 추가한다.
-   - `litellm[proxy]` 전체를 무조건 추가하는 것은 권장하지 않는다. 공격면/의존성이 크다.
-2. architectural route:
-   - LiteLLM streaming iterator/proxy pass-through import chain을 사용하지 않고, raw `httpx.Response`를 bridge-owned observer가 직접 읽는다.
-   - non-stream처럼 Rust/native route의 transport hook만 사용하되 byte stream ownership은 bridge가 유지한다.
+남은 작업은 JetBrains OpenAI Responses 외 provider를 이 계약으로 확장하는 것이다. Wave 1에서는 direct native route만 등록하고, cross-protocol adapter는 Wave 3 gate 전까지 등록하지 않는 편이 안전하다.
 
-어떤 route든 golden test는 `message_start` + `message_delta` usage, disconnect, missing usage, malformed event를 포함해야 한다.
+## 5. Embedding client propagation — LiteLLM upstream gap 유지
 
-## 4. Native Responses registration을 중앙 provider registry로 이동
+Pinned LiteLLM source 기준:
 
-### 근거
+- `VertexEmbedding.embedding(... aembedding=True)`은 `self.async_embedding(...)`에 `client`를 넘기지 않는다.
+- `GoogleBatchEmbeddings.batch_embeddings(... aembedding=True)`은 `self.async_batch_embeddings(...)`에 `client`를 넘기지 않는다.
 
-`openai_like` native responses streaming은 등록되지 않은 상태에서 `LiteLLMUnknownProvider`다. `supports_native_streaming=True`와 `supported_endpoints=["/v1/responses"]`를 등록하면 custom client propagation과 `stream:true` wire 전송이 확인됐다.
+제안:
 
-### 제안
+- production monkeypatch는 사용하지 않는다.
+- 단기에는 provider-specific direct async implementation/internal method에서 `client`를 명시하거나, LiteLLM upstream patch 후 pin bump로 흡수한다.
 
-현재 `_ensure_native_streaming_model_registration()` 류의 지역 등록을 multi-provider registry로 승격한다. registry는 다음을 소유한다.
+## 6. Forced OpenAI chat-completions adapter — Wave 1에서 제외 유지
 
-- dispatch model 이름
-- provider endpoint capability
-- native vs bridge mode
-- streaming byte ownership 정책
-- auth hook factory 연결
+Spike C evidence상 custom `AsyncHTTPHandler`가 transport까지 도달하지 못하고 `api_key` 관련 `InternalServerError`가 발생했다. 별도 조사에서는 OpenAI-compatible streaming call shape도 bare handler와 맞지 않았다.
 
-## 5. Embedding client propagation 우회 또는 upstream patch
+제안:
 
-### 근거
+- Wave 1 direct native 범위에 포함하지 않는다.
+- Wave 3에서 OpenAI client-compatible wrapper 또는 thin direct HTTP adapter로 별도 설계한다.
 
-Pinned LiteLLM source에서:
+## 7. Cost Decision C — 반영 완료
 
-- `VertexEmbedding.embedding(... aembedding=True)`은 `self.async_embedding(...)` 호출에 `client`를 전달하지 않는다.
-- `GoogleBatchEmbeddings.batch_embeddings(... aembedding=True)`은 `self.async_batch_embeddings(...)` 호출에 `client`를 전달하지 않는다.
+PR #85에서 `jetbrains=subscription` product default가 구현됐다. 본 branch의 `tests/test_wave0_cost_decision_c.py`는 이제 missing/empty/malformed/invalid billing JSON에서 JetBrains bypass를 검증한다.
 
-이는 TLS/proxy/auth/cost-aware custom handler를 embeddings에서 사용할 수 없게 만든다.
+이 항목은 추가 production 변경이 필요하지 않다. regression만 유지하면 된다.
 
-### 제안
+## 8. Tool/namespace parity — 여전히 Wave 3 blocker
 
-단기 production 대응은 둘 중 하나다.
+LiteLLM은 많은 machinery를 제공하지만 현재 브리지 parity는 아니다.
 
-1. public `litellm.aembedding` 대신 provider-specific direct async implementation/internal method을 호출해 `client`를 명시적으로 전달한다.
-2. LiteLLM upstream patch를 만들고 pin bump로 흡수한다. patch는 단순히 `client=client` forwarding이어야 한다.
-
-monkeypatch는 production에 사용하지 않는다.
-
-## 6. OpenAI chat-completions adapter는 Wave 3 범위에서 분리
-
-### 근거
-
-Anthropic messages를 OpenAI chat-completions로 강제한 경우 custom `AsyncHTTPHandler`가 transport까지 도달하지 못하고 `api_key` 관련 `InternalServerError`가 발생했다. 별도 조사에서는 OpenAI-compatible streaming path가 bare handler에 맞지 않는 call shape도 드러났다.
-
-### 제안
-
-- Wave 1 direct native 범위에 이 adapter를 포함하지 않는다.
-- Wave 3 cross-protocol parity 작업에서 OpenAI client-compatible wrapper 또는 thin direct HTTP adapter를 별도 설계한다.
-- parity gate 없이 LiteLLM adapter로 교체하지 않는다.
-
-## 7. Cost Decision C의 JetBrains 기본 classification
-
-### 근거
-
-cost tracking 활성화 + JetBrains billing env 누락 시 현재는 `CostConfigError`다. 이는 503로 표면화될 수 있다. 계획 v2 요구와 다르다.
-
-### 제안
-
-`core/async_cost.py` billing composition에 제품 기본값을 추가한다. 의미론 예시:
-
-```python
-billing = {"jetbrains": "subscription", **_billing_config(source)}
-```
-
-operator override 허용 여부는 제품 결정이 필요하다. 어느 쪽이든 다음 regression test를 고정한다.
-
-- env에 JetBrains가 없어도 `before_attempt("jetbrains") is None`
-- metered provider만 reservation
-- unknown은 fail-closed
-- disabled default는 변화 없음
-
-## 8. Tool/namespace parity adapter는 LiteLLM raw flattening을 그대로 채택하지 않음
-
-### 근거
-
-LiteLLM은 대부분의 machinery를 갖고 있지만 다음 차이가 있다.
-
-- upstream 노출명: raw `{namespace}__{tool}`
+- LiteLLM upstream 노출명: raw `{namespace}__{tool}`
 - 현재 브리지: collision-safe hashed `stable_exposed_name`
-- namespaced `tool_choice`: LiteLLM이 flattened name으로 변환하지 않음
+- LiteLLM namespaced `tool_choice`: flattened upstream name으로 변환되지 않음
 
-### 제안
+제안:
 
-Wave 3에서 필요하면 LiteLLM 위에 thin parity adapter를 둔다. adapter 책임:
+1. logical `(kind, namespace, name)` → collision-safe exposed name을 만든다.
+2. tools와 `tool_choice`를 같은 exposed name으로 변환한다.
+3. response/streaming item을 reverse map으로 원래 namespace/name으로 복원한다.
+4. custom tool `content` ↔ Responses `input` mapping을 유지한다.
+5. collision, same bare name across namespaces, default/non-default namespace, conversation state를 golden fixture로 고정한다.
 
-1. logical `(kind, namespace, name)` → collision-safe exposed name 생성
-2. request tools와 `tool_choice`를 같은 exposed name으로 일관 변환
-3. response/streaming item을 reverse map으로 원래 namespace/name에 복원
-4. custom tool arguments `content` ↔ Responses `input` 변환 유지
-5. collision, same bare name across namespaces, default namespace 케이스를 golden fixture로 고정
+이 gate를 통과하기 전에는 legacy thin tool binding을 삭제하지 않는다.
 
-LiteLLM의 built-in restore map만으로는 현재 브리지 계약을 유지할 수 없다.
+## 9. Vertex rerank — 계약 명시 필요
 
-## 9. Vertex rerank는 global-only constraint를 제품 contract에 명시
+- custom client/Bearer 전파는 확인됐다.
+- 그러나 URL은 `locations/global` hardcoded다.
+- token/project resolution도 필요하다.
 
-### 근거
-
-custom client와 Bearer는 전파되지만 URL은 `locations/global`로 hardcoded됐다. 또한 token/project resolution이 필요하다.
-
-### 제안
-
-- rerank가 global-only라면 문서/설정/테스트에 명시한다.
-- regional rerank가 필요하면 LiteLLM upstream patch 또는 thin direct implementation이 필요하다.
-- ADC 대신 JetBrains/Foundry auth를 쓰려면 별도 credential adapter가 필요하다.
+global-only가 제품 계약이면 문서와 테스트에 명시한다. regional rerank가 필요하면 upstream patch 또는 thin direct implementation이 필요하다.

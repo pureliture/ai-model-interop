@@ -1,11 +1,10 @@
 """Wave 0 Spike D: streaming cancellation, terminal usage, and cleanup evidence."""
 
 import asyncio
-import json
 
 import httpx
 
-from openai_compatible_bridge.litellm_responses import _ObservedStreamingResponse
+from openai_compatible_bridge.core.litellm_http import _ObservedStreamingResponse
 from test_wave0_spike_helpers import responses_payload, run_async, sse_bytes
 
 
@@ -35,6 +34,10 @@ def _response(stream: ProbeByteStream) -> httpx.Response:
     return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=stream, request=request)
 
 
+def _observed(response: httpx.Response, recorded: list) -> _ObservedStreamingResponse:
+    return _ObservedStreamingResponse(response, recorded.append, endpoint="chat", provider="jetbrains")
+
+
 def _terminal_event(*, include_usage: bool = True, status: str = "completed") -> bytes:
     terminal = responses_payload()
     if not include_usage:
@@ -49,8 +52,8 @@ def test_full_stream_passes_bytes_unchanged_extracts_terminal_and_records_usage_
         _terminal_event(),
     ]
     stream = ProbeByteStream(chunks)
-    observed = _ObservedStreamingResponse(_response(stream), lambda usage: recorded.append(usage))
     recorded = []
+    observed = _observed(_response(stream), recorded)
 
     async def scenario():
         passed = b""
@@ -77,7 +80,7 @@ def test_client_disconnect_marks_stream_failed_records_no_usage_and_closes_upstr
     ]
     stream = ProbeByteStream(chunks)
     recorded = []
-    observed = _ObservedStreamingResponse(_response(stream), recorded.append)
+    observed = _observed(_response(stream), recorded)
 
     async def scenario():
         iterator = observed.aiter_bytes()
@@ -97,7 +100,7 @@ def test_consumer_cancellation_records_no_usage_and_closes_upstream():
     chunks = [sse_bytes("response.created", {"sequence_number": 1, "response": {**responses_payload(), "status": "in_progress"}})]
     stream = ProbeByteStream(chunks, hang_after_first=True)
     recorded = []
-    observed = _ObservedStreamingResponse(_response(stream), recorded.append)
+    observed = _observed(_response(stream), recorded)
 
     async def scenario():
         async def consume():
@@ -122,7 +125,7 @@ def test_consumer_cancellation_records_no_usage_and_closes_upstream():
 def test_missing_terminal_usage_is_not_synthesized():
     stream = ProbeByteStream([_terminal_event(include_usage=False)])
     recorded = []
-    observed = _ObservedStreamingResponse(_response(stream), recorded.append)
+    observed = _observed(_response(stream), recorded)
 
     async def scenario():
         async for _chunk in observed.aiter_bytes():
@@ -137,7 +140,7 @@ def test_missing_terminal_usage_is_not_synthesized():
 def test_incomplete_terminal_usage_is_retained_when_valid():
     stream = ProbeByteStream([_terminal_event(status="incomplete")])
     recorded = []
-    observed = _ObservedStreamingResponse(_response(stream), recorded.append)
+    observed = _observed(_response(stream), recorded)
 
     async def scenario():
         async for _chunk in observed.aiter_bytes():
@@ -154,7 +157,7 @@ def test_malformed_terminal_json_discards_usage_observation_but_not_wire_bytes()
     malformed = b'event: response.completed\ndata: {"type":"response.completed","response":\n\n'
     stream = ProbeByteStream([malformed])
     recorded = []
-    observed = _ObservedStreamingResponse(_response(stream), recorded.append)
+    observed = _observed(_response(stream), recorded)
 
     async def scenario():
         passed = b""
