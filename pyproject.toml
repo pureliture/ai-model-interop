@@ -16,8 +16,19 @@ dependencies = [
     "uvicorn[standard]>=0.41.0",
 ]
 
+[project.scripts]
+interop = "openai_compatible_bridge.auth_cli:main"
+
+[build-system]
+requires = ["setuptools>=68,<82"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["openai_compatible_bridge*"]
+namespaces = false
+
 [tool.uv]
-package = false
+package = true
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
