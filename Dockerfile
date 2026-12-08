@@ -12,7 +12,7 @@ COPY --from=ghcr.io/astral-sh/uv:0.5.21 /uv /uvx /bin/
 
 # Install the locked runtime dependencies without BuildKit-only mounts.
 COPY pyproject.toml uv.lock /app/
-RUN uv sync --frozen --no-dev --no-editable
+RUN uv sync --frozen --no-dev --no-editable --no-install-project
 
 # Step 3: 애플리케이션 소스 코드 복사 (509 KB)
 COPY openai_compatible_bridge /app/openai_compatible_bridge

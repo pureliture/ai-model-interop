@@ -13,6 +13,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from openai_compatible_bridge import jetbrains_login, main
+from openai_compatible_bridge.core import jetbrains_oauth_flow as oauth_flow
 from openai_compatible_bridge.core.cost_tracking import DisabledCostAccounting
 from openai_compatible_bridge.core.tls import build_tls_verify
 from openai_compatible_bridge.providers import jetbrains_oauth
@@ -90,7 +91,7 @@ def test_oauth_store_passes_tls_verify_and_preserves_client_flags(tmp_path, monk
 def test_login_exchange_passes_tls_verify_and_preserves_client_flags(monkeypatch):
     sentinel = object()
     captured = {}
-    monkeypatch.setattr(jetbrains_login, "build_tls_verify", lambda: sentinel)
+    monkeypatch.setattr(oauth_flow, "build_tls_verify", lambda: sentinel)
 
     class FakeClient:
         def __init__(self, **kwargs):
@@ -106,7 +107,7 @@ def test_login_exchange_passes_tls_verify_and_preserves_client_flags(monkeypatch
                 "expires_in": 3600,
             })
 
-    monkeypatch.setattr(jetbrains_login.httpx, "Client", FakeClient)
+    monkeypatch.setattr(oauth_flow.httpx, "Client", FakeClient)
     state = jetbrains_login.exchange_code("code", "verifier", 62345)
     assert state["access_token"] == "access"
     assert captured["verify"] is sentinel

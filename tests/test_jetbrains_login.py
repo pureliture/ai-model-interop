@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from openai_compatible_bridge import jetbrains_login
+from openai_compatible_bridge.core import jetbrains_oauth_flow as oauth_flow
 from openai_compatible_bridge.providers.jetbrains_oauth import JetBrainsOAuthError
 
 
@@ -41,7 +42,7 @@ def test_exchange_uses_code_verifier_and_does_not_expose_token(monkeypatch):
             calls.append((url, data))
             return httpx.Response(200, json={"access_token": "synthetic-access", "refresh_token": "synthetic-refresh", "expires_in": 3600})
 
-    monkeypatch.setattr(jetbrains_login.httpx, "Client", FakeClient)
+    monkeypatch.setattr(oauth_flow.httpx, "Client", FakeClient)
     state = jetbrains_login.exchange_code("synthetic-code", "synthetic-verifier", 62345)
     assert calls[0][0] == jetbrains_login.TOKEN_URL
     assert calls[0][1] == {"grant_type": "authorization_code", "code": "synthetic-code",
@@ -68,6 +69,7 @@ def test_login_persists_fresh_grant_without_printing_tokens(tmp_path, monkeypatc
         "access_token": "synthetic-access", "refresh_token": "synthetic-refresh", "expires_at": 100,
         "client_id": "junie-cli", "token_url": jetbrains_login.TOKEN_URL,
     })
+    monkeypatch.setattr(jetbrains_login, "validate_access_token", lambda token: {"exp": 100})
     jetbrains_login.login(str(path))
     assert path.stat().st_mode & 0o777 == 0o600
     assert json.loads(path.read_text())["refresh_token"] == "synthetic-refresh"
@@ -88,7 +90,7 @@ def test_failed_exchange_does_not_leak_response(monkeypatch):
         def post(self, *args, **kwargs):
             return httpx.Response(400, text="synthetic-secret")
 
-    monkeypatch.setattr(jetbrains_login.httpx, "Client", FakeClient)
+    monkeypatch.setattr(oauth_flow.httpx, "Client", FakeClient)
     with pytest.raises(JetBrainsOAuthError) as error:
         jetbrains_login.exchange_code("code", "verifier", 62345)
     assert "synthetic-secret" not in str(error.value)

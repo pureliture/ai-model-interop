@@ -13,6 +13,9 @@ logs/
 .harnesskit/
 .pytest_cache/
 .DS_Store
+build/
+dist/
+*.egg-info/
 graphify-out/
 .worktrees/
 .agents/

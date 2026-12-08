@@ -394,7 +394,7 @@ class JetBrainsChatClient:
         except JetBrainsOAuthError as exc:
             raise VertexAPIError(
                 401,
-                f"{exc} Re-authenticate with: uv run python -m openai_compatible_bridge.jetbrains_login --output <oauth-file>",
+                f"{exc} Re-authenticate with: interop auth login --output <oauth-file> --replace",
                 code="provider_auth_error",
             ) from None
 
