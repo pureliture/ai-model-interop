@@ -329,7 +329,7 @@ def test_responses_oauth_refresh_failure_is_401_for_stream_and_non_stream() -> N
                 error = response.json()["error"]
                 assert error["type"] == "authentication_error"
                 assert error["code"] == "provider_auth_error"
-                assert "Re-authenticate with: uv run python -m openai_compatible_bridge.jetbrains_login --output" in error["message"]
+                assert "Re-authenticate with: uv run python -m openai_compatible_bridge auth login --output <oauth-file> --replace" in error["message"]
     finally:
         asyncio.run(jb.close())
 

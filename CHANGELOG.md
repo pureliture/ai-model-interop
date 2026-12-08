@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- JetBrains OAuth `auth login/status/logout` CLI와 새 사용자 온보딩 런북 추가
 - 재전송된 assistant message의 `status` 필드를 chat 변환 시 무시하도록 허용
 - 재전송된 output_text의 `annotations` 필드 무시
 - Responses 입력 이미지의 `detail`/`file_id`를 변환 시 제거

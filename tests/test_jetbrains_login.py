@@ -68,6 +68,7 @@ def test_login_persists_fresh_grant_without_printing_tokens(tmp_path, monkeypatc
         "access_token": "synthetic-access", "refresh_token": "synthetic-refresh", "expires_at": 100,
         "client_id": "junie-cli", "token_url": jetbrains_login.TOKEN_URL,
     })
+    monkeypatch.setattr(jetbrains_login, "validate_access_token", lambda token: {"exp": 100})
     jetbrains_login.login(str(path))
     assert path.stat().st_mode & 0o777 == 0o600
     assert json.loads(path.read_text())["refresh_token"] == "synthetic-refresh"
