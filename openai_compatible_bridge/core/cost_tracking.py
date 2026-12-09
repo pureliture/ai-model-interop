@@ -4,6 +4,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import uuid
 from dataclasses import dataclass, field
@@ -37,6 +38,7 @@ LEDGER_ALLOWED_FIELDS: tuple[str, ...] = (
     "created_at",
     "finalized_at",
     "reconciliation_status",
+    "consumer",
 )
 
 _TEXT_COLUMNS = {
@@ -57,6 +59,7 @@ _TEXT_COLUMNS = {
     "created_at",
     "finalized_at",
     "reconciliation_status",
+    "consumer",
 }
 
 _INTEGER_COLUMNS = {
@@ -70,6 +73,7 @@ _INTEGER_COLUMNS = {
 
 _COST_LOGGER = logging.getLogger("cost_tracking")
 _UNLIMITED_BUDGET_VALUES = {"unlimited"}
+CONSUMER_ID_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 
 
 class CostTrackingError(Exception):
@@ -99,6 +103,7 @@ class BudgetBlock:
     current_estimated_spend: Decimal
     configured_limit: Decimal
     currency: str = "USD"
+    consumer: str | None = None
 
 
 class CostBudgetExceeded(CostTrackingError):
@@ -162,6 +167,37 @@ def _format_budget_limit(limit: Decimal | None) -> str:
     return "unlimited" if limit is None else str(limit)
 
 
+def _format_consumer_limits(limits: Mapping[str, Decimal | None]) -> dict[str, str]:
+    return {consumer: _format_budget_limit(limit) for consumer, limit in sorted(limits.items())}
+
+
+def is_valid_consumer_id(value: str | None) -> bool:
+    return isinstance(value, str) and CONSUMER_ID_PATTERN.fullmatch(value) is not None
+
+
+def _parse_consumer_limits_json(value: str, name: str) -> dict[str, Decimal | None]:
+    raw = value.strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise CostConfigError(f"{name} must be valid JSON") from exc
+    if not isinstance(data, dict):
+        raise CostConfigError(f"{name} must be a JSON object")
+    limits: dict[str, Decimal | None] = {}
+    for consumer, limit in data.items():
+        if not isinstance(consumer, str) or not is_valid_consumer_id(consumer):
+            raise CostConfigError(f"{name} keys must match [a-z0-9][a-z0-9-]{{0,63}}")
+        if isinstance(limit, str) and limit.strip().lower() in _UNLIMITED_BUDGET_VALUES:
+            limits[consumer] = None
+            continue
+        if isinstance(limit, bool) or not isinstance(limit, (str, int, float, Decimal)):
+            raise CostConfigError(f"{name}.{consumer} must be a decimal number or unlimited")
+        limits[consumer] = _parse_decimal(limit, f"{name}.{consumer}", allow_zero=False)
+    return limits
+
+
 @dataclass(frozen=True)
 class CostTrackingConfig:
     enabled: bool
@@ -179,6 +215,16 @@ class CostTrackingConfig:
     tracked_providers: tuple[str, ...] = ()
     backend: str = "sqlite"
     postgres_dsn: str | None = field(default=None, repr=False)
+    consumer_limits_usd: Mapping[str, Decimal | None] = field(default_factory=dict)
+
+    def consumer_limit_for(self, consumer: str | None) -> tuple[bool, Decimal | None]:
+        if consumer is None:
+            return False, None
+        if consumer in self.consumer_limits_usd:
+            return True, self.consumer_limits_usd[consumer]
+        if "default" in self.consumer_limits_usd:
+            return True, self.consumer_limits_usd["default"]
+        return False, None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> "CostTrackingConfig":
@@ -220,6 +266,10 @@ class CostTrackingConfig:
             _require_nonempty(env, "COST_DAILY_LIMIT_USD"),
             "COST_DAILY_LIMIT_USD",
         )
+        consumer_limits_usd = _parse_consumer_limits_json(
+            env.get("COST_CONSUMER_LIMITS_JSON", ""),
+            "COST_CONSUMER_LIMITS_JSON",
+        )
         request_retention_days = _parse_positive_int(
             env.get("COST_RETENTION_REQUEST_DAYS", "90"),
             "COST_RETENTION_REQUEST_DAYS",
@@ -254,6 +304,7 @@ class CostTrackingConfig:
             tracked_providers=tracked_providers,
             backend=backend,
             postgres_dsn=postgres_dsn,
+            consumer_limits_usd=consumer_limits_usd,
         )
 
 
@@ -399,6 +450,7 @@ class CostReservation:
     pricing_version: str
     window_started_at: str
     created_at: str
+    consumer: str | None = None
 
 
 @dataclass(frozen=True)
@@ -502,10 +554,16 @@ class ICostRepository(Protocol):
         cutoff: datetime,
         statuses: tuple[str, ...] | None = None,
         providers: tuple[str, ...] | None = None,
+        consumer: str | None = None,
     ) -> Decimal:
         ...
 
-    def daily_estimated_spend(self, day: str | date, providers: tuple[str, ...] | None = None) -> Decimal:
+    def daily_estimated_spend(
+        self,
+        day: str | date,
+        providers: tuple[str, ...] | None = None,
+        consumer: str | None = None,
+    ) -> Decimal:
         ...
 
     def usage_summary_since(
@@ -513,6 +571,7 @@ class ICostRepository(Protocol):
         cutoff: datetime,
         statuses: tuple[str, ...] | None = None,
         providers: tuple[str, ...] | None = None,
+        consumer: str | None = None,
     ) -> CostUsageSummary:
         ...
 
@@ -609,6 +668,7 @@ class SQLiteCostRepository(ICostRepository):
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_cost_events_created_at ON cost_events(created_at)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_cost_events_status ON cost_events(status)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_cost_events_consumer_created_at ON cost_events(consumer, created_at)")
         conn.commit()
         self._conn = conn
 
@@ -655,8 +715,10 @@ class SQLiteCostRepository(ICostRepository):
         cutoff: datetime,
         statuses: tuple[str, ...] | None = None,
         providers: tuple[str, ...] | None = None,
+        consumer: str | None = None,
     ) -> Decimal:
         provider_clause, provider_params = _provider_filter_sql(providers)
+        consumer_clause, consumer_params = _consumer_filter_sql(consumer)
         if statuses is None:
             row = self.connection.execute(
                 f"""
@@ -664,8 +726,9 @@ class SQLiteCostRepository(ICostRepository):
                 FROM cost_events
                 WHERE created_at >= ? AND billing_eligible = 1
                 {provider_clause}
+                {consumer_clause}
                 """,
-                (_iso(cutoff), *provider_params),
+                (_iso(cutoff), *provider_params, *consumer_params),
             ).fetchall()
         else:
             placeholders = ", ".join("?" for _ in statuses)
@@ -678,8 +741,9 @@ class SQLiteCostRepository(ICostRepository):
                   AND billing_eligible = 1
                   AND status IN ({placeholders})
                   {provider_clause}
+                  {consumer_clause}
                 """,
-                (_iso(cutoff), *statuses, *provider_params),
+                (_iso(cutoff), *statuses, *provider_params, *consumer_params),
             ).fetchall()
         total = Decimal("0")
         for item in row:
@@ -687,11 +751,17 @@ class SQLiteCostRepository(ICostRepository):
                 total += Decimal(str(item["estimated_cost_usd"]))
         return total
 
-    def daily_estimated_spend(self, day: str | date, providers: tuple[str, ...] | None = None) -> Decimal:
+    def daily_estimated_spend(
+        self,
+        day: str | date,
+        providers: tuple[str, ...] | None = None,
+        consumer: str | None = None,
+    ) -> Decimal:
         day_value = _coerce_day(day)
         start = datetime(day_value.year, day_value.month, day_value.day, tzinfo=timezone.utc)
         end = start + timedelta(days=1)
         provider_clause, provider_params = _provider_filter_sql(providers)
+        consumer_clause, consumer_params = _consumer_filter_sql(consumer)
         rows = self.connection.execute(
             f"""
             SELECT estimated_cost_usd
@@ -701,8 +771,9 @@ class SQLiteCostRepository(ICostRepository):
               AND billing_eligible = 1
               AND status IN ('reserved', 'finalized', 'estimated_only')
               {provider_clause}
+              {consumer_clause}
             """,
-            (_iso(start), _iso(end), *provider_params),
+            (_iso(start), _iso(end), *provider_params, *consumer_params),
         ).fetchall()
         total = Decimal("0")
         for row in rows:
@@ -715,8 +786,10 @@ class SQLiteCostRepository(ICostRepository):
         cutoff: datetime,
         statuses: tuple[str, ...] | None = None,
         providers: tuple[str, ...] | None = None,
+        consumer: str | None = None,
     ) -> CostUsageSummary:
         provider_clause, provider_params = _provider_filter_sql(providers)
+        consumer_clause, consumer_params = _consumer_filter_sql(consumer)
         status_clause = ""
         status_params: tuple[str, ...] = ()
         if statuses is not None:
@@ -742,8 +815,9 @@ class SQLiteCostRepository(ICostRepository):
               AND billing_eligible = 1
               {status_clause}
               {provider_clause}
+              {consumer_clause}
             """,
-            (_iso(cutoff), *status_params, *provider_params),
+            (_iso(cutoff), *status_params, *provider_params, *consumer_params),
         ).fetchone()
         return CostUsageSummary(
             estimated_cost_usd=Decimal(str(row["estimated_cost_usd"])),
@@ -1000,12 +1074,14 @@ class BudgetReservationContext:
         model: str,
         forecast_usage: NormalizedUsage,
         provider: str | None = None,
+        consumer: str | None = None,
     ) -> None:
         self.accounting = accounting
         self.endpoint = endpoint
         self.model = model
         self.forecast_usage = forecast_usage
         self.provider = provider
+        self.consumer = consumer
 
         self.current_reservation: CostReservation | None = None
         self.finalized: bool = False
@@ -1025,6 +1101,7 @@ class BudgetReservationContext:
                 model=self.model,
                 forecast_usage=self.forecast_usage,
                 provider=self.provider,
+                consumer=self.consumer,
             )
         self._preflight_done = True
         return self
@@ -1144,6 +1221,7 @@ class BudgetReservationContext:
                 model=model,
                 forecast_usage=forecast_usage,
                 provider=self.provider,
+                consumer=self.consumer,
             )
             self.finalized = False
         else:
@@ -1164,8 +1242,9 @@ class DisabledCostAccounting:
         model: str,
         forecast_usage: NormalizedUsage,
         provider: str | None = None,
+        consumer: str | None = None,
     ) -> BudgetReservationContext:
-        return BudgetReservationContext(self, endpoint, model, forecast_usage, provider=provider)
+        return BudgetReservationContext(self, endpoint, model, forecast_usage, provider=provider, consumer=consumer)
 
     def preflight(
         self,
@@ -1174,6 +1253,7 @@ class DisabledCostAccounting:
         model: str,
         forecast_usage: NormalizedUsage,
         provider: str | None = None,
+        consumer: str | None = None,
     ) -> None:
         return None
 
@@ -1197,7 +1277,7 @@ class DisabledCostAccounting:
     def close(self) -> None:
         return None
 
-    def admin_status(self, *, provider: str | None = None) -> dict[str, Any]:
+    def admin_status(self, *, provider: str | None = None, consumer: str | None = None) -> dict[str, Any]:
         return {"enabled": False}
 
     def admin_events(self, *, limit: int = 100) -> list[dict[str, Any]]:
@@ -1229,6 +1309,7 @@ class MisconfiguredCostAccounting(DisabledCostAccounting):
         model: str,
         forecast_usage: NormalizedUsage,
         provider: str | None = None,
+        consumer: str | None = None,
     ) -> None:
         raise CostConfigError(self.reason)
 
@@ -1243,8 +1324,9 @@ class BudgetGate:
         model: str,
         forecast_usage: NormalizedUsage,
         provider: str | None = None,
+        consumer: str | None = None,
     ) -> BudgetReservationContext:
-        return BudgetReservationContext(self, endpoint, model, forecast_usage, provider=provider)
+        return BudgetReservationContext(self, endpoint, model, forecast_usage, provider=provider, consumer=consumer)
 
     def _tracks_provider(self, provider: str | None) -> bool:
         if not self.config.tracked_providers:
@@ -1282,7 +1364,10 @@ class BudgetGate:
         model: str,
         forecast_usage: NormalizedUsage,
         provider: str | None = None,
+        consumer: str | None = None,
     ) -> CostReservation | None:
+        if consumer is not None and not is_valid_consumer_id(consumer):
+            raise CostConfigError("consumer must match [a-z0-9][a-z0-9-]{0,63}")
         if not self._tracks_provider(provider):
             return None
         self.health.ensure_healthy()
@@ -1310,6 +1395,16 @@ class BudgetGate:
                     providers=self._tracked_provider_filter(),
                 )
 
+                consumer_limit_configured, consumer_limit = self.config.consumer_limit_for(consumer)
+                consumer_daily_spend = Decimal("0")
+                if consumer is not None and consumer_limit_configured and consumer_limit is not None:
+                    consumer_daily_spend = self.ledger.sum_estimated_since(
+                        day_start,
+                        statuses=("reserved", "finalized", "estimated_only"),
+                        providers=self._tracked_provider_filter(),
+                        consumer=consumer,
+                    )
+
                 short_limit = self.config.short_window_limit_usd
                 daily_limit = self.config.daily_limit_usd
                 block: BudgetBlock | None = None
@@ -1329,6 +1424,20 @@ class BudgetGate:
                         configured_limit=daily_limit,
                         currency=price.currency,
                     )
+                elif (
+                    consumer is not None
+                    and consumer_limit_configured
+                    and consumer_limit is not None
+                    and consumer_daily_spend + forecast_cost > consumer_limit
+                ):
+                    block = BudgetBlock(
+                        limit_type="consumer",
+                        reset_at=_iso(day_start + timedelta(days=1)),
+                        current_estimated_spend=consumer_daily_spend,
+                        configured_limit=consumer_limit,
+                        currency=price.currency,
+                        consumer=consumer,
+                    )
 
                 if block is not None:
                     self.ledger.insert_event(
@@ -1336,6 +1445,7 @@ class BudgetGate:
                             "reservation_id": reservation_id,
                             "internal_request_id": internal_request_id,
                             "provider": provider,
+                            "consumer": consumer,
                             "endpoint": endpoint,
                             "model": model,
                             "status": "blocked",
@@ -1362,6 +1472,7 @@ class BudgetGate:
                             "reservation_id": reservation_id,
                             "internal_request_id": internal_request_id,
                             "provider": provider,
+                            "consumer": consumer,
                             "endpoint": endpoint,
                             "model": model,
                             "status": "reserved",
@@ -1422,6 +1533,7 @@ class BudgetGate:
             pricing_version=price.version,
             window_started_at=window_started_at,
             created_at=created_at,
+            consumer=consumer,
         )
 
     def finalize_success(
@@ -1556,7 +1668,9 @@ class BudgetGate:
     def close(self) -> None:
         self.ledger.close()
 
-    def admin_status(self, *, provider: str | None = None) -> dict[str, Any]:
+    def admin_status(self, *, provider: str | None = None, consumer: str | None = None) -> dict[str, Any]:
+        if consumer is not None and not is_valid_consumer_id(consumer):
+            raise CostConfigError("consumer must match [a-z0-9][a-z0-9-]{0,63}")
         now = self._now_fn()
         short_cutoff = now - timedelta(seconds=self.config.short_window_seconds or 0)
         day_start = datetime(now.year, now.month, now.day, tzinfo=timezone.utc)
@@ -1585,6 +1699,45 @@ class BudgetGate:
         )
         short_limit = self.config.short_window_limit_usd
         daily_limit = self.config.daily_limit_usd
+        consumer_status = None
+        if consumer is not None:
+            consumer_limit_configured, consumer_limit = self.config.consumer_limit_for(consumer)
+            consumer_spend = self.ledger.sum_estimated_since(
+                day_start,
+                statuses=("reserved", "finalized", "estimated_only"),
+                providers=provider_filter,
+                consumer=consumer,
+            )
+            consumer_summary = self.ledger.usage_summary_since(
+                day_start,
+                statuses=("reserved", "finalized", "estimated_only"),
+                providers=provider_filter,
+                consumer=consumer,
+            )
+            if not consumer_limit_configured:
+                limit_kind = "unconfigured"
+                limit_value = None
+                limit_source = None
+            else:
+                limit_kind = "unlimited" if consumer_limit is None else "hard"
+                limit_value = _format_budget_limit(consumer_limit)
+                limit_source = "consumer" if consumer in self.config.consumer_limits_usd else "default"
+            consumer_status = {
+                **consumer_summary.as_dict(),
+                "id": consumer,
+                "configured": consumer_limit_configured,
+                "estimated_spend": str(consumer_spend),
+                "limit": limit_value,
+                "limit_kind": limit_kind,
+                "limit_source": limit_source,
+                "enforcement": "enabled" if consumer_limit_configured and consumer_limit is not None else "disabled",
+                "reset_at": _iso(day_start + timedelta(days=1)),
+                "blocked": bool(
+                    consumer_limit_configured
+                    and consumer_limit is not None
+                    and consumer_spend >= consumer_limit
+                ),
+            }
         return {
             "enabled": True,
             "healthy": self.health.healthy,
@@ -1592,6 +1745,8 @@ class BudgetGate:
             "currency": "USD",
             "tracked_providers": list(self.config.tracked_providers) or ["all"],
             "view_provider": requested_provider if requested_provider else (provider_filter[0] if provider_filter and len(provider_filter) == 1 else None),
+            "consumer_limits": _format_consumer_limits(self.config.consumer_limits_usd),
+            "consumer": consumer_status,
             "short_window": {
                 **short_summary.as_dict(),
                 "seconds": self.config.short_window_seconds,
@@ -1688,6 +1843,12 @@ def _provider_filter_sql(providers: tuple[str, ...] | None) -> tuple[str, tuple[
     return f"AND provider IN ({placeholders})", providers
 
 
+def _consumer_filter_sql(consumer: str | None) -> tuple[str, tuple[str, ...]]:
+    if consumer is None:
+        return "", ()
+    return "AND consumer = ?", (consumer,)
+
+
 def read_provider_daily_usage_summary_from_sqlite(
     path: Path,
     provider: str,
@@ -1757,6 +1918,8 @@ def _normalize_ledger_value(name: str, value: Any) -> Any:
         raise CostLedgerValidationError(f"{name} must be an integer")
     if name in {"forecast_cost_usd", "estimated_cost_usd"}:
         return str(_parse_decimal(value, name, allow_zero=True))
+    if name == "consumer" and not is_valid_consumer_id(value):
+        raise CostLedgerValidationError("consumer must match [a-z0-9][a-z0-9-]{0,63}")
     if name in _TEXT_COLUMNS:
         return str(value)
     raise CostLedgerValidationError(f"{name} is not a known ledger field")

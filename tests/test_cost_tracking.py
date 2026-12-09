@@ -83,7 +83,7 @@ def test_config_enabled_requires_ledger_pricing_and_budgets(tmp_path):
         "COST_PRICING_JSON": _pricing_json(),
         "COST_SHORT_WINDOW_SECONDS": "60",
         "COST_SHORT_WINDOW_LIMIT_USD": "1.25",
-        "COST_DAILY_LIMIT_USD": "10.50",
+        "COST_DAILY_LIMIT_USD": "4.00",
     }
 
     config = CostTrackingConfig.from_env(env)
@@ -92,7 +92,7 @@ def test_config_enabled_requires_ledger_pricing_and_budgets(tmp_path):
     assert config.ledger_path == tmp_path / "cost.db"
     assert config.short_window_seconds == 60
     assert config.short_window_limit_usd == Decimal("1.25")
-    assert config.daily_limit_usd == Decimal("10.50")
+    assert config.daily_limit_usd == Decimal("4.00")
 
 
 def test_config_enabled_accepts_unlimited_budget_limits(tmp_path):
@@ -149,7 +149,7 @@ def test_admin_enabled_requires_separate_admin_key(tmp_path):
         "COST_PRICING_JSON": _pricing_json(),
         "COST_SHORT_WINDOW_SECONDS": "60",
         "COST_SHORT_WINDOW_LIMIT_USD": "1.25",
-        "COST_DAILY_LIMIT_USD": "10.50",
+        "COST_DAILY_LIMIT_USD": "4.00",
     }
 
     with pytest.raises(CostConfigError, match="COST_ADMIN_API_KEY"):
@@ -376,17 +376,60 @@ def test_ledger_failure_marks_cost_subsystem_unhealthy(tmp_path, monkeypatch):
         store.ensure_healthy()
 
 
-def _enabled_config(tmp_path, *, short_limit="1.00", daily_limit="10.00") -> CostTrackingConfig:
-    return CostTrackingConfig.from_env(
-        {
-            "COST_TRACKING_ENABLED": "true",
-            "COST_LEDGER_PATH": str(tmp_path / "cost.db"),
-            "COST_PRICING_JSON": _pricing_json(),
-            "COST_SHORT_WINDOW_SECONDS": "60",
-            "COST_SHORT_WINDOW_LIMIT_USD": short_limit,
-            "COST_DAILY_LIMIT_USD": daily_limit,
-        }
+def _enabled_config(
+    tmp_path,
+    *,
+    short_limit="1.00",
+    daily_limit="4.00",
+    consumer_limits: Mapping[str, str] | None = None,
+) -> CostTrackingConfig:
+    env = {
+        "COST_TRACKING_ENABLED": "true",
+        "COST_LEDGER_PATH": str(tmp_path / "cost.db"),
+        "COST_PRICING_JSON": _pricing_json(),
+        "COST_SHORT_WINDOW_SECONDS": "60",
+        "COST_SHORT_WINDOW_LIMIT_USD": short_limit,
+        "COST_DAILY_LIMIT_USD": daily_limit,
+    }
+    if consumer_limits is not None:
+        env["COST_CONSUMER_LIMITS_JSON"] = json.dumps(consumer_limits)
+    return CostTrackingConfig.from_env(env)
+
+
+def test_config_consumer_limits_parse_and_default_fallback(tmp_path):
+    config = _enabled_config(
+        tmp_path,
+        consumer_limits={"repowise": "1.50", "kagent": "1.50", "free": "unlimited", "default": "0.25"},
     )
+
+    assert config.consumer_limit_for("repowise") == (True, Decimal("1.50"))
+    assert config.consumer_limit_for("kagent") == (True, Decimal("1.50"))
+    assert config.consumer_limit_for("free") == (True, None)
+    assert config.consumer_limit_for("unregistered") == (True, Decimal("0.25"))
+    assert config.consumer_limit_for(None) == (False, None)
+
+
+@pytest.mark.parametrize("raw", [
+    "{",
+    "[]",
+    json.dumps({"Bad": "1.00"}),
+    json.dumps({"repowise": "0"}),
+    json.dumps({"repowise": "-1.00"}),
+    json.dumps({"repowise": {}}),
+])
+def test_config_consumer_limits_reject_unsafe_values(tmp_path, raw):
+    env = {
+        "COST_TRACKING_ENABLED": "true",
+        "COST_LEDGER_PATH": str(tmp_path / "cost.db"),
+        "COST_PRICING_JSON": _pricing_json(),
+        "COST_SHORT_WINDOW_SECONDS": "60",
+        "COST_SHORT_WINDOW_LIMIT_USD": "1.00",
+        "COST_DAILY_LIMIT_USD": "4.00",
+        "COST_CONSUMER_LIMITS_JSON": raw,
+    }
+
+    with pytest.raises(CostConfigError, match="COST_CONSUMER_LIMITS_JSON"):
+        CostTrackingConfig.from_env(env)
 
 
 def test_budget_gate_reserves_and_finalizes_success(tmp_path):
@@ -413,7 +456,7 @@ def test_budget_gate_reserves_and_finalizes_success(tmp_path):
 
 
 def test_budget_gate_blocks_short_window_before_upstream(tmp_path):
-    config = _enabled_config(tmp_path, short_limit="0.0001", daily_limit="10.00")
+    config = _enabled_config(tmp_path, short_limit="0.0001", daily_limit="4.00")
     ledger = CostLedger(tmp_path / "cost.db")
     gate = BudgetGate(config=config, ledger=ledger, pricing=PricingCatalog.from_json(_pricing_json()))
 
@@ -447,6 +490,129 @@ def test_budget_gate_blocks_daily_window(tmp_path):
 
     assert excinfo.value.block.limit_type == "daily"
     assert ledger.fetch_events()[0]["limit_type"] == "daily"
+
+
+def test_budget_gate_consumer_limit_isolates_consumers_and_records_events(tmp_path):
+    config = _enabled_config(
+        tmp_path,
+        short_limit="1.00",
+        daily_limit="4.00",
+        consumer_limits={"consumer-a": "0.0003", "consumer-b": "0.0003"},
+    )
+    ledger = CostLedger(tmp_path / "cost.db")
+    gate = BudgetGate(config=config, ledger=ledger, pricing=PricingCatalog.from_json(_pricing_json()))
+    usage = NormalizedUsage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500)
+
+    first = gate.preflight(endpoint="chat", model="chat-model", forecast_usage=usage, consumer="consumer-a")
+    assert first is not None
+    with pytest.raises(CostBudgetExceeded) as excinfo:
+        gate.preflight(endpoint="chat", model="chat-model", forecast_usage=usage, consumer="consumer-a")
+
+    block = excinfo.value.block
+    assert block.limit_type == "consumer"
+    assert block.consumer == "consumer-a"
+    assert block.configured_limit == Decimal("0.0003")
+    assert block.current_estimated_spend == Decimal("0.00025")
+
+    assert gate.preflight(endpoint="chat", model="chat-model", forecast_usage=usage, consumer="consumer-b") is not None
+    assert gate.preflight(endpoint="chat", model="chat-model", forecast_usage=usage) is not None
+
+    events = ledger.fetch_events()
+    assert [event["consumer"] for event in events] == ["consumer-a", "consumer-a", "consumer-b", None]
+    assert events[0]["status"] == "reserved"
+    assert events[1]["status"] == "blocked"
+    assert events[1]["limit_type"] == "consumer"
+
+    status = gate.admin_status(consumer="consumer-a")
+    assert status["consumer_limits"]["consumer-a"] == "0.0003"
+    assert status["consumer"]["id"] == "consumer-a"
+    assert status["consumer"]["configured"] is True
+    assert status["consumer"]["limit"] == "0.0003"
+    assert status["consumer"]["estimated_spend"] == "0.00025"
+    assert status["consumer"]["blocked"] is False
+
+
+def test_budget_gate_global_daily_limit_can_block_before_consumer_limit(tmp_path):
+    config = _enabled_config(
+        tmp_path,
+        short_limit="1.00",
+        daily_limit="0.0004",
+        consumer_limits={"consumer-a": "0.001"},
+    )
+    ledger = CostLedger(tmp_path / "cost.db")
+    gate = BudgetGate(config=config, ledger=ledger, pricing=PricingCatalog.from_json(_pricing_json()))
+    usage = NormalizedUsage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500)
+
+    assert gate.preflight(endpoint="chat", model="chat-model", forecast_usage=usage, consumer="consumer-a") is not None
+    with pytest.raises(CostBudgetExceeded) as excinfo:
+        gate.preflight(endpoint="chat", model="chat-model", forecast_usage=usage, consumer="consumer-a")
+
+    assert excinfo.value.block.limit_type == "daily"
+    assert excinfo.value.block.consumer is None
+    assert ledger.fetch_events()[1]["consumer"] == "consumer-a"
+
+
+def test_budget_gate_default_consumer_limit_applies_only_to_identified_unregistered_consumers(tmp_path):
+    config = _enabled_config(
+        tmp_path,
+        short_limit="1.00",
+        daily_limit="4.00",
+        consumer_limits={"default": "0.0003"},
+    )
+    ledger = CostLedger(tmp_path / "cost.db")
+    gate = BudgetGate(config=config, ledger=ledger, pricing=PricingCatalog.from_json(_pricing_json()))
+    usage = NormalizedUsage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500)
+
+    assert gate.preflight(endpoint="chat", model="chat-model", forecast_usage=usage, consumer="new-consumer") is not None
+    with pytest.raises(CostBudgetExceeded) as excinfo:
+        gate.preflight(endpoint="chat", model="chat-model", forecast_usage=usage, consumer="new-consumer")
+    assert excinfo.value.block.limit_type == "consumer"
+    assert excinfo.value.block.consumer == "new-consumer"
+
+    # 헤더가 없는 요청은 default consumer 상한이 아니라 전역 상한만 적용한다.
+    assert gate.preflight(endpoint="chat", model="chat-model", forecast_usage=usage) is not None
+    status = gate.admin_status(consumer="new-consumer")
+    assert status["consumer"]["limit_source"] == "default"
+
+
+def test_budget_gate_rejects_invalid_consumer_before_writing_events(tmp_path):
+    config = _enabled_config(tmp_path, consumer_limits={"consumer-a": "1.00"})
+    ledger = CostLedger(tmp_path / "cost.db")
+    gate = BudgetGate(config=config, ledger=ledger, pricing=PricingCatalog.from_json(_pricing_json()))
+
+    with pytest.raises(CostConfigError, match="consumer"):
+        gate.preflight(
+            endpoint="chat",
+            model="chat-model",
+            forecast_usage=NormalizedUsage(prompt_tokens=1),
+            consumer="BadConsumer",
+        )
+
+    assert ledger.fetch_events() == []
+
+
+def test_sqlite_initialize_adds_consumer_to_pre_consumer_ledger(tmp_path):
+    path = tmp_path / "cost.db"
+    conn = sqlite3.connect(path)
+    old_columns = [name for name in LEDGER_ALLOWED_FIELDS if name != "consumer"]
+    column_sql = []
+    for name in old_columns:
+        if name == "event_id":
+            column_sql.append("event_id TEXT PRIMARY KEY")
+        elif name in {"billing_eligible", "prompt_tokens", "completion_tokens", "total_tokens", "embedding_tokens", "rerank_units"}:
+            column_sql.append(f"{name} INTEGER")
+        else:
+            column_sql.append(f"{name} TEXT")
+    conn.execute(f"CREATE TABLE cost_events ({', '.join(column_sql)})")
+    conn.commit()
+    conn.close()
+
+    ledger = CostLedger(path)
+    try:
+        columns = {row["name"] for row in ledger.connection.execute("PRAGMA table_info(cost_events)").fetchall()}
+        assert "consumer" in columns
+    finally:
+        ledger.close()
 
 
 def test_budget_gate_unlimited_limits_track_without_blocking(tmp_path):
@@ -569,7 +735,7 @@ def test_provider_daily_usage_summary_handles_old_ledger_schema(tmp_path):
 
 
 def test_budget_gate_release_nonbillable_removes_reserved_spend(tmp_path):
-    config = _enabled_config(tmp_path, short_limit="0.0003", daily_limit="10.00")
+    config = _enabled_config(tmp_path, short_limit="0.0003", daily_limit="4.00")
     ledger = CostLedger(tmp_path / "cost.db")
     gate = BudgetGate(config=config, ledger=ledger, pricing=PricingCatalog.from_json(_pricing_json()))
 
@@ -717,7 +883,7 @@ def test_in_memory_cost_repository_interface_compliance():
 
 
 def test_in_memory_cost_repository_budget_gate_integration(tmp_path):
-    config = _enabled_config(tmp_path, short_limit="0.0003", daily_limit="10.00")
+    config = _enabled_config(tmp_path, short_limit="0.0003", daily_limit="4.00")
     repo = InMemoryCostRepository()
     gate = BudgetGate(config=config, ledger=repo, pricing=PricingCatalog.from_json(_pricing_json()))
 
@@ -808,6 +974,7 @@ class MockCostRepository(ICostRepository):
         cutoff: datetime,
         statuses: tuple[str, ...] | None = None,
         providers: tuple[str, ...] | None = None,
+        consumer: str | None = None,
     ) -> Decimal:
         cutoff_str = _iso(cutoff)
         total = Decimal("0")
@@ -820,11 +987,18 @@ class MockCostRepository(ICostRepository):
                 continue
             if providers is not None and e.get("provider") not in providers:
                 continue
+            if consumer is not None and e.get("consumer") != consumer:
+                continue
             if e["estimated_cost_usd"] is not None:
                 total += Decimal(str(e["estimated_cost_usd"]))
         return total
 
-    def daily_estimated_spend(self, day: str | date, providers: tuple[str, ...] | None = None) -> Decimal:
+    def daily_estimated_spend(
+        self,
+        day: str | date,
+        providers: tuple[str, ...] | None = None,
+        consumer: str | None = None,
+    ) -> Decimal:
         day_value = _coerce_day(day)
         start = datetime(day_value.year, day_value.month, day_value.day, tzinfo=timezone.utc)
         end = start + timedelta(days=1)
@@ -840,6 +1014,8 @@ class MockCostRepository(ICostRepository):
                 continue
             if providers is not None and e.get("provider") not in providers:
                 continue
+            if consumer is not None and e.get("consumer") != consumer:
+                continue
             if e["estimated_cost_usd"] is not None:
                 total += Decimal(str(e["estimated_cost_usd"]))
         return total
@@ -849,6 +1025,7 @@ class MockCostRepository(ICostRepository):
         cutoff: datetime,
         statuses: tuple[str, ...] | None = None,
         providers: tuple[str, ...] | None = None,
+        consumer: str | None = None,
     ) -> CostUsageSummary:
         cutoff_str = _iso(cutoff)
         estimated_cost = Decimal("0")
@@ -864,6 +1041,8 @@ class MockCostRepository(ICostRepository):
             if statuses is not None and e["status"] not in statuses:
                 continue
             if providers is not None and e.get("provider") not in providers:
+                continue
+            if consumer is not None and e.get("consumer") != consumer:
                 continue
             event_count += 1
             estimated_cost += Decimal(str(e["estimated_cost_usd"] or "0"))
@@ -948,7 +1127,7 @@ class MockCostRepository(ICostRepository):
 
 
 def test_mock_cost_repository_budget_gate_integration(tmp_path):
-    config = _enabled_config(tmp_path, short_limit="0.0003", daily_limit="10.00")
+    config = _enabled_config(tmp_path, short_limit="0.0003", daily_limit="4.00")
     repo = MockCostRepository()
     gate = BudgetGate(config=config, ledger=repo, pricing=PricingCatalog.from_json(_pricing_json()))
 
@@ -1020,7 +1199,7 @@ def test_mock_cost_repository_transaction_rollback():
 
 @pytest.mark.anyio
 async def test_budget_reservation_context_success(tmp_path):
-    config = _enabled_config(tmp_path, short_limit="1.00", daily_limit="10.00")
+    config = _enabled_config(tmp_path, short_limit="1.00", daily_limit="4.00")
     repo = MockCostRepository()
     gate = BudgetGate(config=config, ledger=repo, pricing=PricingCatalog.from_json(_pricing_json()))
 
@@ -1039,7 +1218,7 @@ async def test_budget_reservation_context_success(tmp_path):
 
 @pytest.mark.anyio
 async def test_budget_reservation_context_exception(tmp_path):
-    config = _enabled_config(tmp_path, short_limit="1.00", daily_limit="10.00")
+    config = _enabled_config(tmp_path, short_limit="1.00", daily_limit="4.00")
     repo = MockCostRepository()
     gate = BudgetGate(config=config, ledger=repo, pricing=PricingCatalog.from_json(_pricing_json()))
 
@@ -1058,7 +1237,7 @@ async def test_budget_reservation_context_exception(tmp_path):
 
 @pytest.mark.anyio
 async def test_budget_reservation_context_renew(tmp_path):
-    config = _enabled_config(tmp_path, short_limit="1.00", daily_limit="10.00")
+    config = _enabled_config(tmp_path, short_limit="1.00", daily_limit="4.00")
     repo = MockCostRepository()
     gate = BudgetGate(config=config, ledger=repo, pricing=PricingCatalog.from_json(_pricing_json()))
 

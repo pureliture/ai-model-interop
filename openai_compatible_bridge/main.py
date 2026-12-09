@@ -22,6 +22,7 @@ import httpx
 import time
 import uuid
 from contextlib import asynccontextmanager, suppress
+from functools import lru_cache
 from typing import Any, AsyncGenerator, Literal
 
 from fastapi import FastAPI, Header, Request
@@ -74,6 +75,7 @@ from openai_compatible_bridge.core.cost_tracking import (
     CostSubsystemUnhealthy,
     DisabledCostAccounting,
     NormalizedUsage,
+    is_valid_consumer_id,
 )
 from openai_compatible_bridge.providers.foundry import FoundryChatClient
 from openai_compatible_bridge.providers.jetbrains import (
@@ -116,6 +118,48 @@ SUPPORTED_TASK_TYPES = {
 
 VERTEX_TASK_TYPE_DEFAULT = os.getenv("VERTEX_TASK_TYPE_DEFAULT", "RETRIEVAL_DOCUMENT")
 BRIDGE_API_KEY = os.getenv("BRIDGE_API_KEY")
+
+
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate object key")
+        result[key] = value
+    return result
+
+
+@lru_cache(maxsize=8)
+def _parse_bridge_consumer_keys_json(value: str) -> dict[str, str]:
+    raw = value.strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw, object_pairs_hook=_unique_json_object)
+    except (json.JSONDecodeError, ValueError):
+        raise ValueError("BRIDGE_CONSUMER_KEYS_JSON must be a valid JSON object without duplicate keys") from None
+    if not isinstance(data, dict):
+        raise ValueError("BRIDGE_CONSUMER_KEYS_JSON must be a JSON object")
+    mapping: dict[str, str] = {}
+    for api_key, consumer in data.items():
+        if not api_key or any(not 33 <= ord(char) <= 126 for char in api_key):
+            raise ValueError("BRIDGE_CONSUMER_KEYS_JSON keys must be non-empty printable ASCII bearer tokens")
+        if not isinstance(consumer, str) or not is_valid_consumer_id(consumer):
+            raise ValueError("BRIDGE_CONSUMER_KEYS_JSON values must match [a-z0-9][a-z0-9-]{0,63}")
+        mapping[api_key] = consumer
+    return mapping
+
+
+BRIDGE_CONSUMER_KEYS: dict[str, str] | None = None
+_parse_bridge_consumer_keys_json(os.getenv("BRIDGE_CONSUMER_KEYS_JSON", ""))
+
+
+def _bridge_consumer_keys() -> dict[str, str]:
+    if BRIDGE_CONSUMER_KEYS is not None:
+        return BRIDGE_CONSUMER_KEYS
+    return _parse_bridge_consumer_keys_json(os.getenv("BRIDGE_CONSUMER_KEYS_JSON", ""))
+
+
 _COMPAT_MODEL_IDS: set[str] = set()
 _JETBRAINS_MODEL_IDS: set[str] = set()
 _COMPAT_MODEL_META: dict[str, dict[str, Any]] = {}
@@ -468,22 +512,20 @@ def openai_error_response(
 
 
 def budget_exceeded_response(block: BudgetBlock) -> JSONResponse:
-    return JSONResponse(
-        status_code=429,
-        content={
-            "error": {
-                "message": "Cost budget exceeded.",
-                "type": "rate_limit_error",
-                "param": None,
-                "code": "budget_exceeded",
-                "limit_type": block.limit_type,
-                "reset_at": block.reset_at,
-                "current_estimated_spend": str(block.current_estimated_spend),
-                "configured_limit": str(block.configured_limit),
-                "currency": block.currency,
-            }
-        },
-    )
+    error = {
+        "message": "Cost budget exceeded.",
+        "type": "rate_limit_error",
+        "param": None,
+        "code": "budget_exceeded",
+        "limit_type": block.limit_type,
+        "reset_at": block.reset_at,
+        "current_estimated_spend": str(block.current_estimated_spend),
+        "configured_limit": str(block.configured_limit),
+        "currency": block.currency,
+    }
+    if block.consumer is not None:
+        error["consumer"] = block.consumer
+    return JSONResponse(status_code=429, content={"error": error})
 
 
 def map_vertex_status_to_openai_type(status_code: int) -> str:
@@ -613,6 +655,67 @@ MappingLike = dict[str, Any]
 
 def _cost_accounting(request: Request) -> Any:
     return getattr(request.app.state, "cost_accounting", None)
+
+
+def _consumer_id(request: Request) -> str | None:
+    return getattr(getattr(request, "state", None), "consumer_id", None)
+
+
+def _bearer_credential(authorization: str | None) -> str | None:
+    if authorization and authorization.startswith("Bearer "):
+        return authorization[len("Bearer ") :]
+    return None
+
+
+def _wrapper_credential_valid(credential: str | None) -> bool:
+    consumer_keys = _bridge_consumer_keys()
+    if BRIDGE_API_KEY and credential == BRIDGE_API_KEY:
+        return True
+    if credential is not None and credential in consumer_keys:
+        return True
+    return not BRIDGE_API_KEY and not consumer_keys
+
+
+def _request_key_consumer(request: Request) -> str | None:
+    credential = _bearer_credential(request.headers.get("authorization"))
+    if credential is None:
+        credential = request.headers.get("x-api-key")
+    if credential is None:
+        return None
+    return _bridge_consumer_keys().get(credential)
+
+
+def _invalid_consumer_id_response(*, param: str = "X-Consumer-Id") -> JSONResponse:
+    return openai_error_response(
+        message="consumer id must match [a-z0-9][a-z0-9-]{0,63}.",
+        status_code=400,
+        error_type="invalid_request_error",
+        code="invalid_consumer_id",
+        param=param,
+    )
+
+
+async def _consumer_id_dispatch(request: Request, call_next):
+    key_consumer = _request_key_consumer(request)
+    values = request.headers.getlist("x-consumer-id")
+    if len(values) > 1:
+        return _invalid_consumer_id_response()
+    if values:
+        consumer = values[0]
+        if not is_valid_consumer_id(consumer):
+            return _invalid_consumer_id_response()
+        if key_consumer is not None and consumer != key_consumer:
+            return openai_error_response(
+                message="consumer id does not match the authenticated API key.",
+                status_code=403,
+                error_type="permission_error",
+                code="consumer_key_mismatch",
+                param="X-Consumer-Id",
+            )
+        request.state.consumer_id = consumer
+    elif key_consumer is not None:
+        request.state.consumer_id = key_consumer
+    return await call_next(request)
 
 
 async def _cost_query(accounting: Any, method: str, **kwargs: Any) -> Any:
@@ -1087,11 +1190,16 @@ async def admin_cost_status(
     request: Request,
     authorization: str | None = Header(default=None),
     provider: str | None = None,
+    consumer: str | None = None,
 ) -> JSONResponse | dict[str, Any]:
     auth_error = _authorize_cost_admin(request, authorization)
     if auth_error is not None:
         return auth_error
-    return await _cost_query(_cost_accounting(request), "admin_status", provider=provider)
+    if consumer is not None and not is_valid_consumer_id(consumer):
+        return _invalid_consumer_id_response(param="consumer")
+    return await _cost_query(
+        _cost_accounting(request), "admin_status", provider=provider, consumer=consumer,
+    )
 
 
 @app.get("/admin/cost/events", response_model=None)
@@ -1239,7 +1347,7 @@ def _validate_outgoing_messages(messages: list[dict[str, Any]], provider: str, c
 
 @app.get("/v1/models", response_model=None)
 async def list_models(request: Request, authorization: str | None = Header(default=None)) -> JSONResponse | dict[str, Any]:
-    if BRIDGE_API_KEY and authorization != f"Bearer {BRIDGE_API_KEY}":
+    if not _wrapper_credential_valid(_bearer_credential(authorization)):
         return openai_error_response(
             message="Invalid wrapper API key.",
             status_code=401,
@@ -1264,7 +1372,7 @@ async def list_models(request: Request, authorization: str | None = Header(defau
 async def retrieve_model(
     model_id: str, request: Request, authorization: str | None = Header(default=None)
 ) -> JSONResponse | dict[str, Any]:
-    if BRIDGE_API_KEY and authorization != f"Bearer {BRIDGE_API_KEY}":
+    if not _wrapper_credential_valid(_bearer_credential(authorization)):
         return openai_error_response(
             message="Invalid wrapper API key.",
             status_code=401,
@@ -1293,7 +1401,7 @@ async def create_embeddings(
     x_vertex_task_type: str | None = Header(default=None, alias="X-Vertex-Task-Type"),
     x_vertex_title: str | None = Header(default=None, alias="X-Vertex-Title"),
 ) -> JSONResponse | dict[str, Any]:
-    if BRIDGE_API_KEY and authorization != f"Bearer {BRIDGE_API_KEY}":
+    if not _wrapper_credential_valid(_bearer_credential(authorization)):
         return openai_error_response(
             message="Invalid wrapper API key.",
             status_code=401,
@@ -1366,6 +1474,7 @@ async def create_embeddings(
             model=payload.model,
             forecast_usage=_embedding_forecast_usage(texts),
             provider=(_embed_cfg or {}).get("provider", "vertex"),
+            consumer=_consumer_id(request),
         ) as ctx:
             vertex_client: VertexEmbeddingClient = request.app.state.vertex_client
             provider_model = (_embed_cfg or {}).get("provider_model", payload.model)
@@ -1680,7 +1789,7 @@ async def create_chat_completions(
     request: Request,
     authorization: str | None = Header(default=None),
 ) -> JSONResponse | dict[str, Any]:
-    if BRIDGE_API_KEY and authorization != f"Bearer {BRIDGE_API_KEY}":
+    if not _wrapper_credential_valid(_bearer_credential(authorization)):
         return openai_error_response(
             message="Invalid wrapper API key.",
             status_code=401,
@@ -1812,6 +1921,7 @@ async def create_chat_completions(
             model=payload.model,
             forecast_usage=_chat_forecast_usage(payload),
             provider=provider,
+            consumer=_consumer_id(request),
         )
         preflight_error = _preflight_reservation_now(ctx)
         if preflight_error is not None:
@@ -1845,6 +1955,7 @@ async def create_chat_completions(
             model=payload.model,
             forecast_usage=_chat_forecast_usage(payload),
             provider=provider,
+            consumer=_consumer_id(request),
         ) as ctx:
             generate_kwargs = {
                 "model": provider_model,
@@ -2152,6 +2263,7 @@ async def _litellm_native_anthropic_messages_response(
             model=params["model"],
             forecast_usage=forecast_usage,
             provider="jetbrains",
+            consumer=_consumer_id(request),
         )
         context = anthropic_request_context(
             chat_client=chat_client,
@@ -2226,6 +2338,7 @@ async def _litellm_native_anthropic_messages_response(
             model=params["model"],
             forecast_usage=forecast_usage,
             provider="jetbrains",
+            consumer=_consumer_id(request),
         ):
             result = await run_anthropic_messages(
                 registration=JETBRAINS_ANTHROPIC_MESSAGES_REGISTRATION,
@@ -2334,6 +2447,7 @@ async def _litellm_bridge_anthropic_messages_response(
             model=params["model"],
             forecast_usage=forecast_usage,
             provider=provider,
+            consumer=_consumer_id(request),
         )
         preflight_error = _preflight_reservation_now(ctx)
         if preflight_error is not None:
@@ -2489,6 +2603,7 @@ async def _litellm_bridge_anthropic_messages_response(
             model=params["model"],
             forecast_usage=forecast_usage,
             provider=provider,
+            consumer=_consumer_id(request),
         ) as ctx:
             transport = await open_wave3_transport(
                 route=route,
@@ -2565,7 +2680,7 @@ async def create_anthropic_messages(
         credential = authorization[len("Bearer "):]
     elif x_api_key:
         credential = x_api_key
-    if BRIDGE_API_KEY and credential != BRIDGE_API_KEY:
+    if not _wrapper_credential_valid(credential):
         return anthropic_error_response(
             message="Invalid wrapper API key.",
             status_code=401,
@@ -2753,6 +2868,7 @@ async def create_anthropic_messages(
             model=params["model"],
             forecast_usage=_anthropic_forecast_usage(params["messages"], params["max_tokens"]),
             provider=provider,
+            consumer=_consumer_id(request),
         )
         preflight_error = _preflight_reservation_now(ctx)
         if preflight_error is not None:
@@ -2782,6 +2898,7 @@ async def create_anthropic_messages(
             model=params["model"],
             forecast_usage=_anthropic_forecast_usage(params["messages"], params["max_tokens"]),
             provider=provider,
+            consumer=_consumer_id(request),
         ) as ctx:
             if provider == "ollama":
                 result = await chat_client.generate(
@@ -2991,6 +3108,7 @@ async def _litellm_bridge_responses_response(
             model=params["model"],
             forecast_usage=forecast_usage,
             provider=provider,
+            consumer=_consumer_id(request),
         )
         preflight_error = _preflight_reservation_now(ctx)
         if preflight_error is not None:
@@ -3108,6 +3226,7 @@ async def _litellm_bridge_responses_response(
             model=params["model"],
             forecast_usage=forecast_usage,
             provider=provider,
+            consumer=_consumer_id(request),
         ) as ctx:
             transport = await open_wave3_transport(
                 route=route,
@@ -3439,6 +3558,7 @@ async def _litellm_native_responses_response(
             model=prepared.model,
             forecast_usage=forecast_usage,
             provider="jetbrains",
+            consumer=_consumer_id(request),
         )
         iterator = iter_native_responses_sse(
             prepared=prepared,
@@ -3496,6 +3616,7 @@ async def _litellm_native_responses_response(
             model=prepared.model,
             forecast_usage=forecast_usage,
             provider="jetbrains",
+            consumer=_consumer_id(request),
         ):
             return await run_native_responses(
                 prepared=prepared,
@@ -3528,7 +3649,7 @@ async def create_responses(
         credential = authorization[len("Bearer ") :]
     elif x_api_key:
         credential = x_api_key
-    if BRIDGE_API_KEY and credential != BRIDGE_API_KEY:
+    if not _wrapper_credential_valid(credential):
         return openai_error_response(
             message="Invalid wrapper API key.",
             status_code=401,
@@ -3661,6 +3782,7 @@ async def create_responses(
             model=params["model"],
             forecast_usage=forecast_usage,
             provider=provider,
+            consumer=_consumer_id(request),
         )
         preflight_error = _preflight_reservation_now(ctx)
         if preflight_error is not None:
@@ -3681,6 +3803,7 @@ async def create_responses(
             model=params["model"],
             forecast_usage=forecast_usage,
             provider=provider,
+            consumer=_consumer_id(request),
         ) as ctx:
             if provider == "ollama":
                 result = await chat_client.generate(
@@ -3733,7 +3856,7 @@ async def rerank(
     request: Request,
     authorization: str | None = Header(default=None),
 ) -> JSONResponse | dict[str, Any]:
-    if BRIDGE_API_KEY and authorization != f"Bearer {BRIDGE_API_KEY}":
+    if not _wrapper_credential_valid(_bearer_credential(authorization)):
         return openai_error_response(
             message="Invalid wrapper API key.",
             status_code=401,
@@ -3783,6 +3906,7 @@ async def rerank(
             model=payload.model,
             forecast_usage=NormalizedUsage(rerank_units=1),
             provider=(_rank_cfg or {}).get("provider", "vertex"),
+            consumer=_consumer_id(request),
         ) as ctx:
             try:
                 records_out = await rerank_client.rank(
@@ -3918,6 +4042,7 @@ def create_app(
         allow_headers=["*"],
     )
     bridge_app.add_middleware(BaseHTTPMiddleware, dispatch=_registry_hot_reload_dispatch)
+    bridge_app.add_middleware(BaseHTTPMiddleware, dispatch=_consumer_id_dispatch)
     bridge_app.add_exception_handler(RequestValidationError, validation_exception_handler)
     for route in _ROUTE_SOURCE_APP.router.routes:
         if isinstance(route, APIRoute):

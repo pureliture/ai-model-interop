@@ -30,7 +30,7 @@ def cost_env(tmp_path):
         }}),
         "COST_SHORT_WINDOW_SECONDS": "60",
         "COST_SHORT_WINDOW_LIMIT_USD": "1",
-        "COST_DAILY_LIMIT_USD": "10",
+        "COST_DAILY_LIMIT_USD": "4.00",
     }
 
 

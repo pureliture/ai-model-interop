@@ -211,7 +211,7 @@ class AsyncCostAccounting:
         try:
             return await self._admit_io(
                 self._preflight, endpoint=ctx.endpoint, model=ctx.model,
-                forecast_usage=ctx.forecast_usage, provider=provider,
+                forecast_usage=ctx.forecast_usage, provider=provider, consumer=ctx.consumer,
             )
         except (CostConfigError, CostSubsystemUnhealthy):
             self._counts["admission_failures"] += 1
@@ -285,10 +285,10 @@ class AsyncCostAccounting:
             "billing": self.billing, "recording": self.metrics(),
         }
 
-    async def admin_status(self, *, provider: str | None = None) -> dict[str, Any]:
+    async def admin_status(self, *, provider: str | None = None, consumer: str | None = None) -> dict[str, Any]:
         if self.gate is None:
             return await self.readiness()
-        result = await self._admit_io(self.gate.admin_status, provider=provider)
+        result = await self._admit_io(self.gate.admin_status, provider=provider, consumer=consumer)
         result.update(billing=self.billing, recording=self.metrics(), guarantee="forecast_admission_only")
         return result
 

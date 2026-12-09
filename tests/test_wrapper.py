@@ -51,6 +51,27 @@ def test_status_mapping():
     assert wrapper.map_vertex_status_to_openai_type(400) == "invalid_request_error"
 
 
+def test_bridge_consumer_keys_json_parsing_rejects_ambiguous_or_invalid_config():
+    parsed = wrapper._parse_bridge_consumer_keys_json(
+        '{"repowise-example-key":"repowise","kagent-example-key":"kagent"}'
+    )
+    assert parsed == {"repowise-example-key": "repowise", "kagent-example-key": "kagent"}
+    assert wrapper._parse_bridge_consumer_keys_json("") == {}
+
+    invalid_values = [
+        "not-json",
+        "[]",
+        '{"repowise-example-key":"BadConsumer"}',
+        '{"repowise-example-key":"repowise","repowise-example-key":"kagent"}',
+        '{"key with space":"repowise"}',
+    ]
+    for raw in invalid_values:
+        with pytest.raises(ValueError) as excinfo:
+            wrapper._parse_bridge_consumer_keys_json(raw)
+        assert "repowise-example-key" not in str(excinfo.value)
+        assert "key with space" not in str(excinfo.value)
+
+
 def test_encode_embedding_float_passthrough():
     assert wrapper.encode_embedding([0.1, 0.2], "float") == [0.1, 0.2]
 
@@ -2827,11 +2848,12 @@ def _enable_cost_tracking(
     tmp_path,
     *,
     short_limit="1.00",
-    daily_limit="10.00",
+    daily_limit="4.00",
     pricing_json=None,
     admin_key=None,
     reconciliation_enabled=False,
     billing=None,
+    consumer_limits=None,
 ):
     ledger_path = tmp_path / "cost.db"
     monkeypatch.setenv("COST_TRACKING_ENABLED", "true")
@@ -2851,6 +2873,10 @@ def _enable_cost_tracking(
         monkeypatch.setenv("COST_ADMIN_API_KEY", admin_key)
     if reconciliation_enabled:
         monkeypatch.setenv("COST_RECONCILIATION_ENABLED", "true")
+    if consumer_limits is None:
+        monkeypatch.delenv("COST_CONSUMER_LIMITS_JSON", raising=False)
+    else:
+        monkeypatch.setenv("COST_CONSUMER_LIMITS_JSON", json.dumps(consumer_limits))
     return ledger_path
 
 
@@ -2986,7 +3012,7 @@ def test_cost_tracking_budget_block_prevents_upstream_call(monkeypatch, tmp_path
         monkeypatch,
         tmp_path,
         short_limit="0.0001",
-        daily_limit="10.00",
+        daily_limit="4.00",
         pricing_json=_cost_pricing_json(chat_output="1.00"),
     )
     monkeypatch.setenv("COST_TRACKING_PROVIDERS", "ollama")
@@ -3017,7 +3043,7 @@ def test_cost_tracking_streaming_budget_block_prevents_upstream_call(monkeypatch
         monkeypatch,
         tmp_path,
         short_limit="0.0001",
-        daily_limit="10.00",
+        daily_limit="4.00",
         pricing_json=_cost_pricing_json(chat_output="1.00"),
     )
     attempts = cost_http()
@@ -3045,6 +3071,184 @@ def test_cost_tracking_streaming_budget_block_prevents_upstream_call(monkeypatch
     assert len(events) == 1
     assert events[0]["status"] == "blocked"
     assert events[0]["billing_eligible"] == 0
+
+
+def test_cost_tracking_consumer_budget_isolates_consumers(monkeypatch, tmp_path, cost_http):
+    ledger_path = _enable_cost_tracking(
+        monkeypatch,
+        tmp_path,
+        short_limit="1.00",
+        daily_limit="4.00",
+        pricing_json=_cost_pricing_json(chat_output="1.00"),
+        admin_key="admin-secret",
+        consumer_limits={"repowise": "0.0015", "kagent": "0.0015"},
+    )
+    attempts = cost_http(missing_usage=True)
+    payload = {
+        "model": "gemini-2.5-flash",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "max_tokens": 1000,
+    }
+
+    with TestClient(wrapper.app) as client:
+        first = client.post("/v1/chat/completions", json=payload, headers={"X-Consumer-Id": "repowise"})
+        blocked = client.post("/v1/chat/completions", json=payload, headers={"X-Consumer-Id": "repowise"})
+        other = client.post("/v1/chat/completions", json=payload, headers={"X-Consumer-Id": "kagent"})
+        anonymous = client.post("/v1/chat/completions", json=payload)
+        status = client.get(
+            "/admin/cost/status",
+            params={"consumer": "repowise"},
+            headers={"Authorization": "Bearer admin-secret"},
+        )
+        admin_events = client.get("/admin/cost/events", headers={"Authorization": "Bearer admin-secret"})
+
+    assert first.status_code == 200
+    assert blocked.status_code == 429
+    error = blocked.json()["error"]
+    assert error["type"] == "rate_limit_error"
+    assert error["code"] == "budget_exceeded"
+    assert error["limit_type"] == "consumer"
+    assert error["consumer"] == "repowise"
+    assert error["configured_limit"] == "0.0015"
+    assert error["current_estimated_spend"] == "0.0010001"
+    assert "reset_at" in error
+    assert other.status_code == 200
+    assert anonymous.status_code == 200
+    assert len(attempts) == 3
+
+    events = _read_cost_events(ledger_path)
+    assert len(events) == 4
+    blocked_events = [event for event in events if event["status"] == "blocked"]
+    assert len(blocked_events) == 1
+    assert blocked_events[0]["consumer"] == "repowise"
+    assert blocked_events[0]["limit_type"] == "consumer"
+    assert any(event["consumer"] == "kagent" and event["status"] == "reserved" for event in events)
+    assert any(event["consumer"] is None and event["status"] == "reserved" for event in events)
+
+    assert status.status_code == 200
+    assert status.json()["consumer_limits"]["repowise"] == "0.0015"
+    assert status.json()["consumer"]["id"] == "repowise"
+    assert status.json()["consumer"]["estimated_spend"] == "0.0010001"
+    assert admin_events.status_code == 200
+    assert any(row.get("consumer") == "repowise" for row in admin_events.json()["data"])
+
+
+def test_cost_tracking_consumer_api_keys_isolate_consumers(monkeypatch, tmp_path, cost_http):
+    ledger_path = _enable_cost_tracking(
+        monkeypatch,
+        tmp_path,
+        short_limit="1.00",
+        daily_limit="4.00",
+        pricing_json=_cost_pricing_json(chat_output="1.00"),
+        admin_key="admin-secret",
+        consumer_limits={"repowise": "0.0025", "kagent": "0.0015"},
+    )
+    monkeypatch.setattr(wrapper, "BRIDGE_API_KEY", "bridge-main-example-key")
+    monkeypatch.setenv("BRIDGE_CONSUMER_KEYS_JSON", json.dumps({
+        "repowise-example-key": "repowise",
+        "kagent-example-key": "kagent",
+    }))
+    attempts = cost_http(missing_usage=True)
+    payload = {
+        "model": "gemini-2.5-flash",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "max_tokens": 1000,
+    }
+
+    def auth(key):
+        return {"Authorization": f"Bearer {key}"}
+
+    with TestClient(wrapper.app) as client:
+        first = client.post("/v1/chat/completions", json=payload, headers=auth("repowise-example-key"))
+        matching = client.post(
+            "/v1/chat/completions",
+            json=payload,
+            headers=auth("repowise-example-key") | {"X-Consumer-Id": "repowise"},
+        )
+        blocked = client.post("/v1/chat/completions", json=payload, headers=auth("repowise-example-key"))
+        other = client.post("/v1/chat/completions", json=payload, headers=auth("kagent-example-key"))
+        shared = client.post("/v1/chat/completions", json=payload, headers=auth("bridge-main-example-key"))
+        unknown = client.post("/v1/chat/completions", json=payload, headers=auth("unregistered-example-key"))
+        mismatch = client.post(
+            "/v1/chat/completions",
+            json=payload,
+            headers=auth("repowise-example-key") | {"X-Consumer-Id": "kagent"},
+        )
+        status = client.get(
+            "/admin/cost/status",
+            params={"consumer": "repowise"},
+            headers={"Authorization": "Bearer admin-secret"},
+        )
+        admin_events = client.get("/admin/cost/events", headers={"Authorization": "Bearer admin-secret"})
+
+    assert first.status_code == 200
+    assert matching.status_code == 200
+    assert blocked.status_code == 429
+    error = blocked.json()["error"]
+    assert error["limit_type"] == "consumer"
+    assert error["consumer"] == "repowise"
+    assert other.status_code == 200
+    assert shared.status_code == 200
+    assert unknown.status_code == 401
+    assert unknown.json()["error"]["code"] == "invalid_api_key"
+    assert mismatch.status_code == 403
+    assert mismatch.json()["error"]["code"] == "consumer_key_mismatch"
+    assert len(attempts) == 4
+
+    events = _read_cost_events(ledger_path)
+    assert len(events) == 5
+    repowise_events = [event for event in events if event["consumer"] == "repowise"]
+    assert len([event for event in repowise_events if event["status"] == "reserved"]) == 2
+    assert len([event for event in repowise_events if event["status"] == "blocked"]) == 1
+    assert any(event["consumer"] == "kagent" and event["status"] == "reserved" for event in events)
+    assert any(event["consumer"] is None and event["status"] == "reserved" for event in events)
+
+    assert status.status_code == 200
+    assert status.json()["consumer"]["id"] == "repowise"
+    assert status.json()["consumer"]["estimated_spend"] == "0.0020002"
+    assert admin_events.status_code == 200
+    assert any(row.get("consumer") == "repowise" for row in admin_events.json()["data"])
+    assert any(row.get("consumer") == "kagent" for row in admin_events.json()["data"])
+
+
+def test_consumer_api_key_is_accepted_on_x_api_key_ingress(monkeypatch):
+    monkeypatch.setattr(wrapper, "BRIDGE_API_KEY", "bridge-main-example-key")
+    monkeypatch.setenv("BRIDGE_CONSUMER_KEYS_JSON", json.dumps({"repowise-example-key": "repowise"}))
+
+    with TestClient(wrapper.app) as client:
+        valid = client.post("/v1/messages", content="not-json", headers={"x-api-key": "repowise-example-key"})
+        invalid = client.post("/v1/messages", content="not-json", headers={"x-api-key": "unregistered-example-key"})
+
+    assert valid.status_code == 400
+    assert invalid.status_code == 401
+
+
+def test_cost_tracking_rejects_invalid_consumer_header_before_upstream(monkeypatch, tmp_path, cost_http):
+    _enable_cost_tracking(monkeypatch, tmp_path, consumer_limits={"repowise": "1.50"})
+    attempts = cost_http()
+
+    with TestClient(wrapper.app) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            json={"model": "gemini-2.5-flash", "messages": [{"role": "user", "content": "Hi"}]},
+            headers={"X-Consumer-Id": "BadConsumer"},
+        )
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_consumer_id"
+    assert response.json()["error"]["param"] == "X-Consumer-Id"
+    assert attempts == []
+
+    with TestClient(wrapper.app) as client:
+        duplicate = client.post(
+            "/v1/chat/completions",
+            json={"model": "gemini-2.5-flash", "messages": [{"role": "user", "content": "Hi"}]},
+            headers=[("X-Consumer-Id", "repowise"), ("X-Consumer-Id", "kagent")],
+        )
+
+    assert duplicate.status_code == 400
+    assert duplicate.json()["error"]["code"] == "invalid_consumer_id"
+    assert attempts == []
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -3308,7 +3512,7 @@ def test_cost_admin_requires_separate_admin_key(monkeypatch, tmp_path):
     body = admin_key.json()
     assert body["enabled"] is True
     assert body["short_window"]["limit"] == "1.00"
-    assert body["daily"]["limit"] == "10.00"
+    assert body["daily"]["limit"] == "4.00"
 
 
 def test_cost_admin_events_and_logs_are_payload_free(monkeypatch, tmp_path, caplog, cost_http):

@@ -35,5 +35,5 @@ def test_schema_cli_is_idempotent_and_starts_empty(pg_dsn, monkeypatch, capsys):
     monkeypatch.setenv("COST_LEDGER_POSTGRES_DSN", pg_dsn)
     for _ in range(2):
         assert main(["--apply"]) == 0
-        assert json.loads(capsys.readouterr().out) == {"ok": True, "version": 1}
+        assert json.loads(capsys.readouterr().out) == {"ok": True, "version": 2}
     assert PostgresCostRepository(pg_dsn).fetch_events() == []
