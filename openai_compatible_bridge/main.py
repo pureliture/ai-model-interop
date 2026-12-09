@@ -22,6 +22,7 @@ import httpx
 import time
 import uuid
 from contextlib import asynccontextmanager, suppress
+from functools import lru_cache
 from typing import Any, AsyncGenerator, Literal
 
 from fastapi import FastAPI, Header, Request
@@ -117,6 +118,48 @@ SUPPORTED_TASK_TYPES = {
 
 VERTEX_TASK_TYPE_DEFAULT = os.getenv("VERTEX_TASK_TYPE_DEFAULT", "RETRIEVAL_DOCUMENT")
 BRIDGE_API_KEY = os.getenv("BRIDGE_API_KEY")
+
+
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate object key")
+        result[key] = value
+    return result
+
+
+@lru_cache(maxsize=8)
+def _parse_bridge_consumer_keys_json(value: str) -> dict[str, str]:
+    raw = value.strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw, object_pairs_hook=_unique_json_object)
+    except (json.JSONDecodeError, ValueError):
+        raise ValueError("BRIDGE_CONSUMER_KEYS_JSON must be a valid JSON object without duplicate keys") from None
+    if not isinstance(data, dict):
+        raise ValueError("BRIDGE_CONSUMER_KEYS_JSON must be a JSON object")
+    mapping: dict[str, str] = {}
+    for api_key, consumer in data.items():
+        if not api_key or any(not 33 <= ord(char) <= 126 for char in api_key):
+            raise ValueError("BRIDGE_CONSUMER_KEYS_JSON keys must be non-empty printable ASCII bearer tokens")
+        if not isinstance(consumer, str) or not is_valid_consumer_id(consumer):
+            raise ValueError("BRIDGE_CONSUMER_KEYS_JSON values must match [a-z0-9][a-z0-9-]{0,63}")
+        mapping[api_key] = consumer
+    return mapping
+
+
+BRIDGE_CONSUMER_KEYS: dict[str, str] | None = None
+_parse_bridge_consumer_keys_json(os.getenv("BRIDGE_CONSUMER_KEYS_JSON", ""))
+
+
+def _bridge_consumer_keys() -> dict[str, str]:
+    if BRIDGE_CONSUMER_KEYS is not None:
+        return BRIDGE_CONSUMER_KEYS
+    return _parse_bridge_consumer_keys_json(os.getenv("BRIDGE_CONSUMER_KEYS_JSON", ""))
+
+
 _COMPAT_MODEL_IDS: set[str] = set()
 _JETBRAINS_MODEL_IDS: set[str] = set()
 _COMPAT_MODEL_META: dict[str, dict[str, Any]] = {}
@@ -618,6 +661,30 @@ def _consumer_id(request: Request) -> str | None:
     return getattr(getattr(request, "state", None), "consumer_id", None)
 
 
+def _bearer_credential(authorization: str | None) -> str | None:
+    if authorization and authorization.startswith("Bearer "):
+        return authorization[len("Bearer ") :]
+    return None
+
+
+def _wrapper_credential_valid(credential: str | None) -> bool:
+    consumer_keys = _bridge_consumer_keys()
+    if BRIDGE_API_KEY and credential == BRIDGE_API_KEY:
+        return True
+    if credential is not None and credential in consumer_keys:
+        return True
+    return not BRIDGE_API_KEY and not consumer_keys
+
+
+def _request_key_consumer(request: Request) -> str | None:
+    credential = _bearer_credential(request.headers.get("authorization"))
+    if credential is None:
+        credential = request.headers.get("x-api-key")
+    if credential is None:
+        return None
+    return _bridge_consumer_keys().get(credential)
+
+
 def _invalid_consumer_id_response(*, param: str = "X-Consumer-Id") -> JSONResponse:
     return openai_error_response(
         message="consumer id must match [a-z0-9][a-z0-9-]{0,63}.",
@@ -629,6 +696,7 @@ def _invalid_consumer_id_response(*, param: str = "X-Consumer-Id") -> JSONRespon
 
 
 async def _consumer_id_dispatch(request: Request, call_next):
+    key_consumer = _request_key_consumer(request)
     values = request.headers.getlist("x-consumer-id")
     if len(values) > 1:
         return _invalid_consumer_id_response()
@@ -636,7 +704,17 @@ async def _consumer_id_dispatch(request: Request, call_next):
         consumer = values[0]
         if not is_valid_consumer_id(consumer):
             return _invalid_consumer_id_response()
+        if key_consumer is not None and consumer != key_consumer:
+            return openai_error_response(
+                message="consumer id does not match the authenticated API key.",
+                status_code=403,
+                error_type="permission_error",
+                code="consumer_key_mismatch",
+                param="X-Consumer-Id",
+            )
         request.state.consumer_id = consumer
+    elif key_consumer is not None:
+        request.state.consumer_id = key_consumer
     return await call_next(request)
 
 
@@ -1269,7 +1347,7 @@ def _validate_outgoing_messages(messages: list[dict[str, Any]], provider: str, c
 
 @app.get("/v1/models", response_model=None)
 async def list_models(request: Request, authorization: str | None = Header(default=None)) -> JSONResponse | dict[str, Any]:
-    if BRIDGE_API_KEY and authorization != f"Bearer {BRIDGE_API_KEY}":
+    if not _wrapper_credential_valid(_bearer_credential(authorization)):
         return openai_error_response(
             message="Invalid wrapper API key.",
             status_code=401,
@@ -1294,7 +1372,7 @@ async def list_models(request: Request, authorization: str | None = Header(defau
 async def retrieve_model(
     model_id: str, request: Request, authorization: str | None = Header(default=None)
 ) -> JSONResponse | dict[str, Any]:
-    if BRIDGE_API_KEY and authorization != f"Bearer {BRIDGE_API_KEY}":
+    if not _wrapper_credential_valid(_bearer_credential(authorization)):
         return openai_error_response(
             message="Invalid wrapper API key.",
             status_code=401,
@@ -1323,7 +1401,7 @@ async def create_embeddings(
     x_vertex_task_type: str | None = Header(default=None, alias="X-Vertex-Task-Type"),
     x_vertex_title: str | None = Header(default=None, alias="X-Vertex-Title"),
 ) -> JSONResponse | dict[str, Any]:
-    if BRIDGE_API_KEY and authorization != f"Bearer {BRIDGE_API_KEY}":
+    if not _wrapper_credential_valid(_bearer_credential(authorization)):
         return openai_error_response(
             message="Invalid wrapper API key.",
             status_code=401,
@@ -1711,7 +1789,7 @@ async def create_chat_completions(
     request: Request,
     authorization: str | None = Header(default=None),
 ) -> JSONResponse | dict[str, Any]:
-    if BRIDGE_API_KEY and authorization != f"Bearer {BRIDGE_API_KEY}":
+    if not _wrapper_credential_valid(_bearer_credential(authorization)):
         return openai_error_response(
             message="Invalid wrapper API key.",
             status_code=401,
@@ -2602,7 +2680,7 @@ async def create_anthropic_messages(
         credential = authorization[len("Bearer "):]
     elif x_api_key:
         credential = x_api_key
-    if BRIDGE_API_KEY and credential != BRIDGE_API_KEY:
+    if not _wrapper_credential_valid(credential):
         return anthropic_error_response(
             message="Invalid wrapper API key.",
             status_code=401,
@@ -3571,7 +3649,7 @@ async def create_responses(
         credential = authorization[len("Bearer ") :]
     elif x_api_key:
         credential = x_api_key
-    if BRIDGE_API_KEY and credential != BRIDGE_API_KEY:
+    if not _wrapper_credential_valid(credential):
         return openai_error_response(
             message="Invalid wrapper API key.",
             status_code=401,
@@ -3778,7 +3856,7 @@ async def rerank(
     request: Request,
     authorization: str | None = Header(default=None),
 ) -> JSONResponse | dict[str, Any]:
-    if BRIDGE_API_KEY and authorization != f"Bearer {BRIDGE_API_KEY}":
+    if not _wrapper_credential_valid(_bearer_credential(authorization)):
         return openai_error_response(
             message="Invalid wrapper API key.",
             status_code=401,

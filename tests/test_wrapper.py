@@ -51,6 +51,27 @@ def test_status_mapping():
     assert wrapper.map_vertex_status_to_openai_type(400) == "invalid_request_error"
 
 
+def test_bridge_consumer_keys_json_parsing_rejects_ambiguous_or_invalid_config():
+    parsed = wrapper._parse_bridge_consumer_keys_json(
+        '{"repowise-example-key":"repowise","kagent-example-key":"kagent"}'
+    )
+    assert parsed == {"repowise-example-key": "repowise", "kagent-example-key": "kagent"}
+    assert wrapper._parse_bridge_consumer_keys_json("") == {}
+
+    invalid_values = [
+        "not-json",
+        "[]",
+        '{"repowise-example-key":"BadConsumer"}',
+        '{"repowise-example-key":"repowise","repowise-example-key":"kagent"}',
+        '{"key with space":"repowise"}',
+    ]
+    for raw in invalid_values:
+        with pytest.raises(ValueError) as excinfo:
+            wrapper._parse_bridge_consumer_keys_json(raw)
+        assert "repowise-example-key" not in str(excinfo.value)
+        assert "key with space" not in str(excinfo.value)
+
+
 def test_encode_embedding_float_passthrough():
     assert wrapper.encode_embedding([0.1, 0.2], "float") == [0.1, 0.2]
 
@@ -3110,6 +3131,96 @@ def test_cost_tracking_consumer_budget_isolates_consumers(monkeypatch, tmp_path,
     assert status.json()["consumer"]["estimated_spend"] == "0.0010001"
     assert admin_events.status_code == 200
     assert any(row.get("consumer") == "repowise" for row in admin_events.json()["data"])
+
+
+def test_cost_tracking_consumer_api_keys_isolate_consumers(monkeypatch, tmp_path, cost_http):
+    ledger_path = _enable_cost_tracking(
+        monkeypatch,
+        tmp_path,
+        short_limit="1.00",
+        daily_limit="4.00",
+        pricing_json=_cost_pricing_json(chat_output="1.00"),
+        admin_key="admin-secret",
+        consumer_limits={"repowise": "0.0025", "kagent": "0.0015"},
+    )
+    monkeypatch.setattr(wrapper, "BRIDGE_API_KEY", "bridge-main-example-key")
+    monkeypatch.setenv("BRIDGE_CONSUMER_KEYS_JSON", json.dumps({
+        "repowise-example-key": "repowise",
+        "kagent-example-key": "kagent",
+    }))
+    attempts = cost_http(missing_usage=True)
+    payload = {
+        "model": "gemini-2.5-flash",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "max_tokens": 1000,
+    }
+
+    def auth(key):
+        return {"Authorization": f"Bearer {key}"}
+
+    with TestClient(wrapper.app) as client:
+        first = client.post("/v1/chat/completions", json=payload, headers=auth("repowise-example-key"))
+        matching = client.post(
+            "/v1/chat/completions",
+            json=payload,
+            headers=auth("repowise-example-key") | {"X-Consumer-Id": "repowise"},
+        )
+        blocked = client.post("/v1/chat/completions", json=payload, headers=auth("repowise-example-key"))
+        other = client.post("/v1/chat/completions", json=payload, headers=auth("kagent-example-key"))
+        shared = client.post("/v1/chat/completions", json=payload, headers=auth("bridge-main-example-key"))
+        unknown = client.post("/v1/chat/completions", json=payload, headers=auth("unregistered-example-key"))
+        mismatch = client.post(
+            "/v1/chat/completions",
+            json=payload,
+            headers=auth("repowise-example-key") | {"X-Consumer-Id": "kagent"},
+        )
+        status = client.get(
+            "/admin/cost/status",
+            params={"consumer": "repowise"},
+            headers={"Authorization": "Bearer admin-secret"},
+        )
+        admin_events = client.get("/admin/cost/events", headers={"Authorization": "Bearer admin-secret"})
+
+    assert first.status_code == 200
+    assert matching.status_code == 200
+    assert blocked.status_code == 429
+    error = blocked.json()["error"]
+    assert error["limit_type"] == "consumer"
+    assert error["consumer"] == "repowise"
+    assert other.status_code == 200
+    assert shared.status_code == 200
+    assert unknown.status_code == 401
+    assert unknown.json()["error"]["code"] == "invalid_api_key"
+    assert mismatch.status_code == 403
+    assert mismatch.json()["error"]["code"] == "consumer_key_mismatch"
+    assert len(attempts) == 4
+
+    events = _read_cost_events(ledger_path)
+    assert len(events) == 5
+    repowise_events = [event for event in events if event["consumer"] == "repowise"]
+    assert len([event for event in repowise_events if event["status"] == "reserved"]) == 2
+    assert len([event for event in repowise_events if event["status"] == "blocked"]) == 1
+    assert any(event["consumer"] == "kagent" and event["status"] == "reserved" for event in events)
+    assert any(event["consumer"] is None and event["status"] == "reserved" for event in events)
+
+    assert status.status_code == 200
+    assert status.json()["consumer"]["id"] == "repowise"
+    assert status.json()["consumer"]["estimated_spend"] == "0.0020002"
+    assert admin_events.status_code == 200
+    assert any(row.get("consumer") == "repowise" for row in admin_events.json()["data"])
+    assert any(row.get("consumer") == "kagent" for row in admin_events.json()["data"])
+
+
+def test_consumer_api_key_is_accepted_on_x_api_key_ingress(monkeypatch):
+    monkeypatch.setattr(wrapper, "BRIDGE_API_KEY", "bridge-main-example-key")
+    monkeypatch.setenv("BRIDGE_CONSUMER_KEYS_JSON", json.dumps({"repowise-example-key": "repowise"}))
+
+    with TestClient(wrapper.app) as client:
+        valid = client.post("/v1/messages", content="not-json", headers={"x-api-key": "repowise-example-key"})
+        invalid = client.post("/v1/messages", content="not-json", headers={"x-api-key": "unregistered-example-key"})
+
+    assert valid.status_code == 400
+    assert invalid.status_code == 401
 
 
 def test_cost_tracking_rejects_invalid_consumer_header_before_upstream(monkeypatch, tmp_path, cost_http):

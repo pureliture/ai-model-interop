@@ -8,6 +8,7 @@
     "VERTEX_TASK_TYPE_DEFAULT": {"type": "enum", "values": ["UNSPECIFIED", "RETRIEVAL_QUERY", "RETRIEVAL_DOCUMENT", "SEMANTIC_SIMILARITY", "CLASSIFICATION", "CLUSTERING", "QUESTION_ANSWERING", "FACT_VERIFICATION", "CODE_RETRIEVAL_QUERY"]},
     "VERTEX_AUTO_TRUNCATE": {"type": "boolean"},
     "BRIDGE_API_KEY": {"type": "secret"},
+    "BRIDGE_CONSUMER_KEYS_JSON": {"type": "secret"},
     "STREAM_INCLUDE_USAGE_DEFAULT": {"type": "boolean"},
     "TOKEN_REFRESH_SKEW_SECONDS": {"type": "integer", "min": 0, "max": 999999},
     "MAX_CONCURRENCY": {"type": "integer", "min": 1, "max": 9999999999},

@@ -8,7 +8,7 @@
 - 분류는 provider 전체 credential/baseURL 경로에 적용된다. 같은 provider의 다른 계약을 alias별로 혼합할 수 없으며 별도 deployment로 분리해야 한다.
 - `COST_TRACKING_PROVIDERS`의 빈 값=전체 추적 의미와 provider 선택 scope는 legacy다. 새 runtime은 이 키를 무시한다. 모든 `metered` 시도를 검사하고, 유효한 `subscription`/`nonbillable`은 가격·비용 설정·DB 장애와 무관하게 비용 경로 전체를 우회한다. 분류 자체의 유효성은 필수다.
 - `COST_TRACKING_ENABLED=false`는 보호 기능을 명시적으로 끈 상태다. `unlimited`는 예산 한도 차단만 해제하며 종량제의 분류·가격·DB 검사는 유지한다.
-- `X-Consumer-Id`는 선택적 소비자 식별자이며 `[a-z0-9][a-z0-9-]{0,63}`만 허용한다. 헤더가 없으면 전역 예산만 적용한다. `COST_CONSUMER_LIMITS_JSON`의 등록 키가 우선하고 `default`는 미등록 소비자에게만 적용된다.
+- `X-Consumer-Id`는 선택적 소비자 식별자이며 `[a-z0-9][a-z0-9-]{0,63}`만 허용한다. `BRIDGE_CONSUMER_KEYS_JSON`에 인증 key가 매핑돼 있으면 헤더가 없을 때 그 consumer를 사용하고, 헤더가 있으면 key 매핑과 정확히 일치해야 한다. 헤더와 key 매핑이 모두 없으면 전역 예산만 적용한다. `COST_CONSUMER_LIMITS_JSON`의 등록 키가 우선하고 `default`는 미등록 소비자에게만 적용된다.
 - 종량제 chat은 `input_per_million`과 `output_per_million`, embeddings는 `embedding_per_million`, rerank는 `rerank_per_unit`을 모두 명시해야 한다. 적용 가격 차원이 누락되거나 잘못되면 전송 전에 차단한다.
 
 ## 전송 직전 판정

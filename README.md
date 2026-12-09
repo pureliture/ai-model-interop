@@ -188,7 +188,7 @@ Ollama Cloud는 strict structured output을 보장하지 않으므로 repair는 
 
 Claude Code / Claude Desktop 연결용 Anthropic Messages ingress다. 요청은 `openai_compatible_bridge/anthropic_ingress.py`에서 OpenAI-shape으로 번역된 뒤 기존 registry 라우팅 + forecast budget gate를 그대로 탄다. upstream은 바뀌지 않는다.
 
-* 인증: `Authorization: Bearer <BRIDGE_API_KEY>` 또는 `x-api-key: <BRIDGE_API_KEY>`. 키가 비어 있으면 강제하지 않는다 (기존 ingress와 동일).
+* 인증: `Authorization: Bearer <BRIDGE_API_KEY>` 또는 `x-api-key: <BRIDGE_API_KEY>`. `BRIDGE_CONSUMER_KEYS_JSON`에 등록된 consumer 전용 키도 같은 방식으로 통과한다. 등록되지 않은 키는 401이다. `BRIDGE_API_KEY`와 consumer key가 모두 비어 있으면 강제하지 않는다 (기존 ingress와 동일).
 * `system`(string|list), `tools`(`input_schema`→JSON Schema), `tool_choice`(`auto`/`any`/`tool`/`none`), `stop_sequences`, `temperature`/`top_p`, `stream` 지원. Claude Code의 `output_config.effort`(`low`/`medium`/`high`/`xhigh`/`max`)는 `openai_compat` provider에 `reasoning_effort`로 전달한다. 지원 단계는 선택한 OpenCode 모델과 해당 OpenAI-compatible endpoint에 따라 다르다. `thinking` 대화 이력 블록은 무시하고, image/document 등 미디어 블록은 400으로 거부한다.
 * tool 호출 가능 provider: Vertex, Foundry(`PROVIDER_TOOL_SUPPORT`). Ollama는 `tools` 포함 시 400. Vertex function calling(`functionDeclarations`/`functionResponse`, id 합성 `call_<name>_<idx>`)은 `providers/vertex.py`가 담당하고, tool 포함 스트림은 buffered 단일 이벤트로 반환한다.
 * 스트리밍은 Anthropic SSE(`message_start`/`content_block_delta`/`message_delta`/`message_stop`)이며 `[DONE]`을 보내지 않는다. `message_start`의 usage는 0으로 시작하고 최종 `message_delta`에 실제값을 싣는다.
@@ -387,6 +387,7 @@ Client 요청에는 provider field를 넣지 않습니다. `model` 값이 regist
 | Variable | Default | Description |
 |---|---|---|
 | `BRIDGE_API_KEY` | `""` | Client request 보호용 선택적 Bearer token. |
+| `BRIDGE_CONSUMER_KEYS_JSON` | `""` | consumer별 추가 API key를 `{ "<raw-api-key>": "repowise" }` 형태로 매핑하는 Secret JSON. 실제 키는 Secret에만 저장. |
 | `EMBEDDINGS_MAX_REQUEST_BYTES` | `1048576` | `/v1/embeddings` HTTP 본문 최대 바이트. JSON 파싱 전에 검사하며 초과 시 `413/request_too_large`. Content-Length가 없는 전송에도 적용. 모델의 토큰 제한과는 별개. |
 | `EMBEDDINGS_MAX_INFLIGHT` | `32` | 프로세스당 embedding 요청 처리 상한과 실제 Vertex embedding HTTP 전송 상한에 같은 값을 적용(1 이상). 포화 시 슬롯이 빌 때까지 FIFO(도착 순서)로 대기하며 신규 요청이 대기자를 앞지르지 않음. 요청 상태는 `/readyz`의 `embeddings.inflight`, `embeddings.queue_depth`, `embeddings.capacity`로 계측(리미터가 없거나 metrics 실패 시 `embeddings: null`로 폴백하고 상태 코드는 `cost_tracking`만으로 결정). |
 | `EMBEDDINGS_QUEUE_TIMEOUT_SECONDS` | `30` | embedding 슬롯 대기 상한(초, 유한한 0 이상). 상한 초과 시에만 `429/embedding_concurrency_limit`과 `Retry-After: 2`. `0`은 포화 시 즉시 거부를 복원. 음수·비정상 값은 기동 실패. 대기 중 본문도 요청별 바이트 제한 적용. |
@@ -519,7 +520,11 @@ Foundry chat alias는 선택적으로 `protocol`을 지정합니다. 허용값�
 
 #### 소비자별 일일 예산
 
-비용 추적 대상 요청은 선택적 `X-Consumer-Id` 헤더로 소비자를 구분할 수 있습니다. 허용 형식은 `[a-z0-9][a-z0-9-]{0,63}`이며, 잘못된 값이나 중복 헤더는 유료 호출 전에 HTTP 400 `invalid_consumer_id`로 거부합니다. 헤더가 없으면 기존과 동일하게 전역 예산만 적용합니다. 이 헤더는 인증이 아니라 비용 attribution입니다. 현재 단일 `BRIDGE_API_KEY`를 공유하는 client는 값을 바꿀 수 있으므로, 강한 격리가 필요하면 client별 credential이나 별도 deployment가 필요합니다.
+비용 추적 대상 요청은 선택적 `X-Consumer-Id` 헤더 또는 consumer 전용 API key로 소비자를 구분할 수 있습니다. 헤더 허용 형식은 `[a-z0-9][a-z0-9-]{0,63}`이며, 잘못된 값이나 중복 헤더는 유료 호출 전에 HTTP 400 `invalid_consumer_id`로 거부합니다. 헤더와 key 매핑이 모두 없으면 기존과 동일하게 전역 예산만 적용합니다.
+
+`BRIDGE_CONSUMER_KEYS_JSON`은 raw API key를 consumer id에 매핑하는 Secret JSON입니다. 예를 들어 `{"repowise-example-key":"repowise"}`이면 `Authorization: Bearer repowise-example-key` 또는 `x-api-key: repowise-example-key` 요청이 인증을 통과하고 자동으로 `repowise`로 집계됩니다. key는 공백 없는 printable ASCII bearer token이어야 하고, consumer value는 헤더와 같은 형식이어야 합니다. 중복 key, malformed JSON, 잘못된 consumer value는 process 시작 실패로 fail-closed합니다. 여러 key를 같은 consumer에 매핑할 수 있으므로 key rotation에 사용할 수 있습니다. 실제 key는 로그·문서·admin 응답에 노출하지 않습니다.
+
+key 매핑이 있는 요청에서 `X-Consumer-Id`를 생략하면 key의 consumer를 사용합니다. 헤더도 있으면 두 값이 정확히 같아야 하며, 다르면 HTTP 403 `consumer_key_mismatch`로 거부합니다. 매핑되지 않은 공유 `BRIDGE_API_KEY` 요청에서는 유효한 헤더만으로 attribution할 수 있습니다. 이 경우 헤더는 인증이 아니므로 client가 값을 바꿀 수 있습니다. 강한 attribution이 필요하면 consumer별 key를 사용하세요.
 
 `COST_CONSUMER_LIMITS_JSON`은 소비자별 UTC 일 단위 상한을 USD 문자열로 설정합니다.
 
@@ -677,7 +682,7 @@ Bridge를 로컬/사내망에 띄웠다면, OpenAI API 규격을 지원하는 �
 |---|---|---|
 | **API Provider** | `OpenAI` 또는 compatible provider | 도구별 custom OpenAI-compatible provider 선택 |
 | **Base URL** | `http://127.0.0.1:8000` | Docker host debug port를 쓰면 `http://127.0.0.1:8930` |
-| **API Key** | `BRIDGE_API_KEY` 값 또는 dummy string | `BRIDGE_API_KEY`가 비어 있으면 인증은 강제되지 않음 |
+| **API Key** | `BRIDGE_API_KEY` 또는 consumer별 key 값. 인증이 비어 있으면 dummy string | `BRIDGE_API_KEY`와 `BRIDGE_CONSUMER_KEYS_JSON`가 모두 비어 있으면 인증은 강제되지 않음 |
 | **Model Name** | Registry alias | 예: `gemini-2.5-flash`, `llama-local` |
 
 Docker network 내부 client는 service DNS를 사용할 수 있습니다.
