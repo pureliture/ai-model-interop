@@ -118,7 +118,7 @@ def _enable_ollama_cost_tracking(monkeypatch, tmp_path, *, pricing_json: str | N
     monkeypatch.setenv("COST_PRICING_JSON", pricing_json or _ollama_pricing_json())
     monkeypatch.setenv("COST_SHORT_WINDOW_SECONDS", "60")
     monkeypatch.setenv("COST_SHORT_WINDOW_LIMIT_USD", "1.00")
-    monkeypatch.setenv("COST_DAILY_LIMIT_USD", "10.00")
+    monkeypatch.setenv("COST_DAILY_LIMIT_USD", "4.00")
     return ledger_path
 
 

@@ -26,16 +26,17 @@ from openai_compatible_bridge.core.cost_tracking import (
     CostUsageSummary,
     ICostRepository,
     NormalizedUsage,
+    is_valid_consumer_id,
     ReconciliationResult,
     _iso,
     _utcnow,
 )
 
 SCHEMA = "bridge_cost"
-CURRENT_SCHEMA_VERSION = 1
+CURRENT_SCHEMA_VERSION = 2
 ADVISORY_LOCK_KEY = 0x4252494447454354
 
-_MIGRATIONS = ((1, "0001_initial.sql"),)
+_MIGRATIONS = ((1, "0001_initial.sql"), (2, "0002_consumer.sql"))
 _MONEY_FIELDS = {"forecast_cost_usd", "estimated_cost_usd"}
 _TIME_FIELDS = {"created_at", "window_started_at", "finalized_at"}
 _USAGE_FIELDS = {"prompt_tokens", "completion_tokens", "total_tokens", "embedding_tokens", "rerank_units"}
@@ -244,6 +245,8 @@ def _normalize(name: str, value: Any) -> Any:
         if not isinstance(value, int) or value < 0 or value > 2**63 - 1:
             raise CostLedgerValidationError("사용량은 음이 아닌 BIGINT 값이어야 합니다.")
         return int(value)
+    if name == "consumer" and not is_valid_consumer_id(value):
+        raise CostLedgerValidationError("consumer는 [a-z0-9][a-z0-9-]{0,63} 형식이어야 합니다.")
     return str(value)
 
 
@@ -268,7 +271,11 @@ def _same_fields(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
     return all(_db_value(name, value) == _db_value(name, right[name]) for name, value in left.items())
 
 
-def _filters(statuses: tuple[str, ...] | None, providers: tuple[str, ...] | None) -> tuple[str, list[Any]]:
+def _filters(
+    statuses: tuple[str, ...] | None,
+    providers: tuple[str, ...] | None,
+    consumer: str | None = None,
+) -> tuple[str, list[Any]]:
     clause = ""
     params: list[Any] = []
     if statuses is not None:
@@ -277,6 +284,9 @@ def _filters(statuses: tuple[str, ...] | None, providers: tuple[str, ...] | None
     if providers:
         clause += " AND provider = ANY(%s)"
         params.append(list(providers))
+    if consumer is not None:
+        clause += " AND consumer = %s"
+        params.append(consumer)
     return clause, params
 
 
@@ -541,8 +551,9 @@ class PostgresCostRepository(ICostRepository):
         cutoff: datetime,
         statuses: tuple[str, ...] | None = None,
         providers: tuple[str, ...] | None = None,
+        consumer: str | None = None,
     ) -> Decimal:
-        clause, params = _filters(statuses, providers)
+        clause, params = _filters(statuses, providers, consumer)
         window = "created_at >= %s"
         cost = "estimated_cost_usd"
         if statuses is not None and "reserved" in statuses:
@@ -555,10 +566,15 @@ class PostgresCostRepository(ICostRepository):
                 (_timestamp(cutoff), *params),
             ).fetchone()["total"]
 
-    def daily_estimated_spend(self, day: str | date, providers: tuple[str, ...] | None = None) -> Decimal:
+    def daily_estimated_spend(
+        self,
+        day: str | date,
+        providers: tuple[str, ...] | None = None,
+        consumer: str | None = None,
+    ) -> Decimal:
         day_value = _day(day)
         start = datetime(day_value.year, day_value.month, day_value.day, tzinfo=UTC)
-        clause, params = _filters(("reserved", "finalized", "estimated_only"), providers)
+        clause, params = _filters(("reserved", "finalized", "estimated_only"), providers, consumer)
         with self._read() as conn:
             return conn.execute(
                 f"SELECT COALESCE(SUM(estimated_cost_usd), 0) AS total FROM {SCHEMA}.cost_events "
@@ -571,8 +587,9 @@ class PostgresCostRepository(ICostRepository):
         cutoff: datetime,
         statuses: tuple[str, ...] | None = None,
         providers: tuple[str, ...] | None = None,
+        consumer: str | None = None,
     ) -> CostUsageSummary:
-        clause, params = _filters(statuses, providers)
+        clause, params = _filters(statuses, providers, consumer)
         with self._read() as conn:
             row = conn.execute(
                 f"""

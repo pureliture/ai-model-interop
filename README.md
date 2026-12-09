@@ -438,7 +438,8 @@ Client 요청에는 provider field를 넣지 않습니다. `model` 값이 regist
 | `COST_PRICING_PATH` | `""` | 가격 JSON 파일 경로. |
 | `COST_SHORT_WINDOW_SECONDS` | `""` | 단기 budget window 길이(초). 종량제 비용 판정 시 필수. |
 | `COST_SHORT_WINDOW_LIMIT_USD` | `""` | 단기 forecast limit. `unlimited`는 예산 한도 차단만 해제하며 분류/가격/DB 검사는 유지. |
-| `COST_DAILY_LIMIT_USD` | `""` | UTC 일 단위 forecast limit. `unlimited`는 예산 한도 차단만 해제. |
+| `COST_DAILY_LIMIT_USD` | `""` | UTC 일 단위 전역 forecast limit. `unlimited`는 예산 한도 차단만 해제. 예제/compose 기준값은 `4.00`이며 runtime 자체는 env를 그대로 따른다. |
+| `COST_CONSUMER_LIMITS_JSON` | `""` | `X-Consumer-Id`별 UTC 일 단위 forecast limit map. 예: `{"repowise":"1.50","kagent":"1.50","default":"0.50"}`. |
 | `COST_ADMIN_ENABLED` | `false` | Private cost admin API 활성화 여부. |
 | `COST_ADMIN_API_KEY` | `""` | Cost admin 전용 Bearer token. `BRIDGE_API_KEY`와 별도 값이어야 함. |
 | `COST_RECONCILIATION_ENABLED` | `false` | Cloud Billing BigQuery reconciliation 활성화 여부. |
@@ -516,9 +517,41 @@ Foundry chat alias는 선택적으로 `protocol`을 지정합니다. 허용값�
 
 `COST_TRACKING_PROVIDERS`의 빈 값=전체 추적 또는 특정 provider만 추적하던 동작은 legacy입니다. 새 runtime은 이 값을 무시하므로 종량제가 scope에서 빠지거나 구독형이 비용 원장에 기록되지 않습니다. `COST_TRACKING_ENABLED=false`는 기존처럼 **보호 기능 전체를 명시적으로 끈 상태**입니다. 두 limit을 `unlimited`로 설정하면 예산 한도 차단만 해제하며 종량제 분류·가격·DB 검사는 유지합니다.
 
+#### 소비자별 일일 예산
+
+비용 추적 대상 요청은 선택적 `X-Consumer-Id` 헤더로 소비자를 구분할 수 있습니다. 허용 형식은 `[a-z0-9][a-z0-9-]{0,63}`이며, 잘못된 값이나 중복 헤더는 유료 호출 전에 HTTP 400 `invalid_consumer_id`로 거부합니다. 헤더가 없으면 기존과 동일하게 전역 예산만 적용합니다. 이 헤더는 인증이 아니라 비용 attribution입니다. 현재 단일 `BRIDGE_API_KEY`를 공유하는 client는 값을 바꿀 수 있으므로, 강한 격리가 필요하면 client별 credential이나 별도 deployment가 필요합니다.
+
+`COST_CONSUMER_LIMITS_JSON`은 소비자별 UTC 일 단위 상한을 USD 문자열로 설정합니다.
+
+```json
+{"repowise":"1.50","kagent":"1.50","default":"0.50"}
+```
+
+키도 헤더와 같은 형식이어야 합니다. 값은 양의 10진수 또는 `unlimited`입니다. 등록된 키가 우선하고, `default` 키가 있으면 미등록 소비자에게만 적용됩니다. 미등록 소비자이고 `default`도 없으면 전역 예산만 적용합니다. `default`는 헤더 없는 요청에는 적용하지 않습니다.
+
+Admission은 같은 원장 transaction에서 단기 window, 전역 일일 상한, 해당 소비자 일일 상한을 검사합니다. 전역 사용량은 모든 소비자와 익명 요청을 합산하고, 소비자 사용량은 같은 `consumer` 값만 합산합니다. 같은 금액은 허용하고 초과만 거부합니다. 소비자 상한 초과의 429는 기존 `budget_exceeded` shape를 유지하며 아래 필드를 추가합니다.
+
+```json
+{
+  "error": {
+    "type": "rate_limit_error",
+    "code": "budget_exceeded",
+    "limit_type": "consumer",
+    "consumer": "repowise",
+    "configured_limit": "1.50",
+    "current_estimated_spend": "1.25",
+    "reset_at": "2026-12-10T00:00:00Z"
+  }
+}
+```
+
+원장의 `cost_events.consumer`는 nullable입니다. `/admin/cost/events`의 기존 event 필드는 유지되고 `consumer`가 추가됩니다. `/admin/cost/status`는 설정된 `consumer_limits`를 포함하며, `?consumer=repowise`를 지정하면 기존 전역 `short_window`/`daily` 집계는 바꾸지 않고 별도 `consumer` 집계를 반환합니다.
+
+SQLite ledger는 기동 시 누락된 `consumer` 컬럼과 `(consumer, created_at)` 인덱스를 추가합니다. PostgreSQL은 schema version **2**부터 같은 컬럼/인덱스를 사용하며 runtime이 DDL을 실행하지 않으므로, 기존 version 1 DB는 새 runtime 시작 전에 `uv run python -m openai_compatible_bridge.core.cost_schema --apply`를 승인된 migrator 자격증명으로 실행해야 합니다. 데이터 변환은 없고 기존 row의 `consumer`는 `NULL`로 남습니다. 마이그레이션하지 않은 DB에서는 schema 검증이 실패해 metered 요청이 fail-closed 됩니다.
+
 #### 전송 직전의 공유 판정
 
-PostgreSQL 사용 시 `bridge_cost.cost_events`가 유일한 admission authority입니다. 캐시 없이 같은 transaction에서 비차단 advisory lock으로 `기간 내 확정 추정치 + 모든 미확정 예약 + 이번 forecast <= limit`을 검사하고 예약합니다. 다른 admission이 락을 보유하면 DB lock queue에 서지 않고 앱에서 짧게 재시도한 뒤 fail-closed 합니다. 단기 window와 UTC 일 단위 한도에 각각 적용하며 같은 금액은 허용합니다. 모든 pod가 같은 DB와 분류·가격·한도·lock 계약을 사용해야 합니다.
+PostgreSQL 사용 시 `bridge_cost.cost_events`가 유일한 admission authority입니다. 캐시 없이 같은 transaction에서 비차단 advisory lock으로 `기간 내 확정 추정치 + 모든 미확정 예약 + 이번 forecast <= limit`을 검사하고 예약합니다. 다른 admission이 락을 보유하면 DB lock queue에 서지 않고 앱에서 짧게 재시도한 뒤 fail-closed 합니다. 단기 window와 UTC 일 단위 한도에 각각 적용하며 같은 금액은 허용합니다. `X-Consumer-Id`가 있는 요청은 같은 transaction에서 해당 소비자의 UTC 일 단위 한도도 함께 검사합니다. 모든 pod가 같은 DB와 분류·가격·한도·lock 계약을 사용해야 합니다.
 
 예약은 요청 입구에서 한 번만 하는 것이 아니라 **각 실제 provider HTTP 전송 직전**에 수행합니다. Embedding batch, repair, retry, streaming fallback도 각각 새 판정과 예약을 거칩니다. 분할 호출은 원 요청의 forecast 전체를 보수적으로 적용하고 repair는 변경된 모델과 forecast를 사용합니다. HTTP transport의 숨은 자동 재시도는 사용하지 않습니다.
 
@@ -608,6 +641,7 @@ docker compose up -d --build
 `COST_LEDGER_BACKEND=postgres`와 외부 주입 `COST_LEDGER_POSTGRES_DSN`을 명시합니다.
 Neurons와 분리된 전용 논리 DB 및 고정 schema `bridge_cost`를 사용하고 runtime에는 DDL 권한을 주지 않습니다.
 새 DB는 **빈 상태로 시작**하며 SQLite 데이터 복사·이관·역이관은 제공하지 않습니다.
+consumer 예산 컬럼을 포함한 현재 schema version은 **2**입니다. 기존 version 1 DB는 nullable `consumer` 추가 외에 데이터 변환이 없지만, 새 runtime 시작 전에 version 2 migration을 적용해야 schema 검증을 통과합니다.
 Migrator 자격증명을 같은 DSN 환경 변수로 주입한 별도 승인 절차에서 schema만 적용합니다.
 아래 명령은 절차 예시이며 이번 문서 작업에서 실행하지 않았습니다.
 

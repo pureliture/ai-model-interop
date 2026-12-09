@@ -164,6 +164,43 @@ def test_initialize_never_creates_schema(pg_dsn):
         repo.close()
 
 
+def test_consumer_column_insert_fetch_and_filtered_spend(repository):
+    first = _event(
+        event_id="consumer-a-event",
+        consumer="repowise",
+        estimated_cost_usd=Decimal("0.25"),
+        forecast_cost_usd=Decimal("0.25"),
+    )
+    second = _event(
+        event_id="consumer-b-event",
+        consumer="kagent",
+        estimated_cost_usd=Decimal("0.50"),
+        forecast_cost_usd=Decimal("0.50"),
+    )
+    anonymous = _event(
+        event_id="anonymous-event",
+        estimated_cost_usd=Decimal("1.00"),
+        forecast_cost_usd=Decimal("1.00"),
+    )
+    repository.insert_event(first)
+    repository.insert_event(second)
+    repository.insert_event(anonymous)
+
+    rows = repository.fetch_events()
+    assert {row["event_id"]: row["consumer"] for row in rows} == {
+        "consumer-a-event": "repowise",
+        "consumer-b-event": "kagent",
+        "anonymous-event": None,
+    }
+    cutoff = NOW - timedelta(days=1)
+    assert repository.sum_estimated_since(cutoff, consumer="repowise") == Decimal("0.25")
+    assert repository.sum_estimated_since(cutoff, consumer="kagent") == Decimal("0.50")
+    assert repository.sum_estimated_since(cutoff) == Decimal("1.75")
+    summary = repository.usage_summary_since(cutoff, consumer="repowise")
+    assert summary.estimated_cost_usd == Decimal("0.25")
+    assert summary.event_count == 1
+
+
 def test_prepare_insert_fetch_precision_and_utc(repository):
     tiny = Decimal("0.000000000000000000000000000000000000123456789123456789")
     prepared = repository.prepare_event(_event(

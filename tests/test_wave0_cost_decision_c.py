@@ -30,7 +30,7 @@ def _enabled_env(tmp_path, billing: dict[str, str]) -> dict[str, str]:
         ),
         "COST_SHORT_WINDOW_SECONDS": "60",
         "COST_SHORT_WINDOW_LIMIT_USD": "1",
-        "COST_DAILY_LIMIT_USD": "10",
+        "COST_DAILY_LIMIT_USD": "4.00",
         "COST_PROVIDER_BILLING_JSON": json.dumps(billing),
     }
 

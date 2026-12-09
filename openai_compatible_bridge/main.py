@@ -74,6 +74,7 @@ from openai_compatible_bridge.core.cost_tracking import (
     CostSubsystemUnhealthy,
     DisabledCostAccounting,
     NormalizedUsage,
+    is_valid_consumer_id,
 )
 from openai_compatible_bridge.providers.foundry import FoundryChatClient
 from openai_compatible_bridge.providers.jetbrains import (
@@ -468,22 +469,20 @@ def openai_error_response(
 
 
 def budget_exceeded_response(block: BudgetBlock) -> JSONResponse:
-    return JSONResponse(
-        status_code=429,
-        content={
-            "error": {
-                "message": "Cost budget exceeded.",
-                "type": "rate_limit_error",
-                "param": None,
-                "code": "budget_exceeded",
-                "limit_type": block.limit_type,
-                "reset_at": block.reset_at,
-                "current_estimated_spend": str(block.current_estimated_spend),
-                "configured_limit": str(block.configured_limit),
-                "currency": block.currency,
-            }
-        },
-    )
+    error = {
+        "message": "Cost budget exceeded.",
+        "type": "rate_limit_error",
+        "param": None,
+        "code": "budget_exceeded",
+        "limit_type": block.limit_type,
+        "reset_at": block.reset_at,
+        "current_estimated_spend": str(block.current_estimated_spend),
+        "configured_limit": str(block.configured_limit),
+        "currency": block.currency,
+    }
+    if block.consumer is not None:
+        error["consumer"] = block.consumer
+    return JSONResponse(status_code=429, content={"error": error})
 
 
 def map_vertex_status_to_openai_type(status_code: int) -> str:
@@ -613,6 +612,32 @@ MappingLike = dict[str, Any]
 
 def _cost_accounting(request: Request) -> Any:
     return getattr(request.app.state, "cost_accounting", None)
+
+
+def _consumer_id(request: Request) -> str | None:
+    return getattr(getattr(request, "state", None), "consumer_id", None)
+
+
+def _invalid_consumer_id_response(*, param: str = "X-Consumer-Id") -> JSONResponse:
+    return openai_error_response(
+        message="consumer id must match [a-z0-9][a-z0-9-]{0,63}.",
+        status_code=400,
+        error_type="invalid_request_error",
+        code="invalid_consumer_id",
+        param=param,
+    )
+
+
+async def _consumer_id_dispatch(request: Request, call_next):
+    values = request.headers.getlist("x-consumer-id")
+    if len(values) > 1:
+        return _invalid_consumer_id_response()
+    if values:
+        consumer = values[0]
+        if not is_valid_consumer_id(consumer):
+            return _invalid_consumer_id_response()
+        request.state.consumer_id = consumer
+    return await call_next(request)
 
 
 async def _cost_query(accounting: Any, method: str, **kwargs: Any) -> Any:
@@ -1087,11 +1112,16 @@ async def admin_cost_status(
     request: Request,
     authorization: str | None = Header(default=None),
     provider: str | None = None,
+    consumer: str | None = None,
 ) -> JSONResponse | dict[str, Any]:
     auth_error = _authorize_cost_admin(request, authorization)
     if auth_error is not None:
         return auth_error
-    return await _cost_query(_cost_accounting(request), "admin_status", provider=provider)
+    if consumer is not None and not is_valid_consumer_id(consumer):
+        return _invalid_consumer_id_response(param="consumer")
+    return await _cost_query(
+        _cost_accounting(request), "admin_status", provider=provider, consumer=consumer,
+    )
 
 
 @app.get("/admin/cost/events", response_model=None)
@@ -1366,6 +1396,7 @@ async def create_embeddings(
             model=payload.model,
             forecast_usage=_embedding_forecast_usage(texts),
             provider=(_embed_cfg or {}).get("provider", "vertex"),
+            consumer=_consumer_id(request),
         ) as ctx:
             vertex_client: VertexEmbeddingClient = request.app.state.vertex_client
             provider_model = (_embed_cfg or {}).get("provider_model", payload.model)
@@ -1812,6 +1843,7 @@ async def create_chat_completions(
             model=payload.model,
             forecast_usage=_chat_forecast_usage(payload),
             provider=provider,
+            consumer=_consumer_id(request),
         )
         preflight_error = _preflight_reservation_now(ctx)
         if preflight_error is not None:
@@ -1845,6 +1877,7 @@ async def create_chat_completions(
             model=payload.model,
             forecast_usage=_chat_forecast_usage(payload),
             provider=provider,
+            consumer=_consumer_id(request),
         ) as ctx:
             generate_kwargs = {
                 "model": provider_model,
@@ -2152,6 +2185,7 @@ async def _litellm_native_anthropic_messages_response(
             model=params["model"],
             forecast_usage=forecast_usage,
             provider="jetbrains",
+            consumer=_consumer_id(request),
         )
         context = anthropic_request_context(
             chat_client=chat_client,
@@ -2226,6 +2260,7 @@ async def _litellm_native_anthropic_messages_response(
             model=params["model"],
             forecast_usage=forecast_usage,
             provider="jetbrains",
+            consumer=_consumer_id(request),
         ):
             result = await run_anthropic_messages(
                 registration=JETBRAINS_ANTHROPIC_MESSAGES_REGISTRATION,
@@ -2334,6 +2369,7 @@ async def _litellm_bridge_anthropic_messages_response(
             model=params["model"],
             forecast_usage=forecast_usage,
             provider=provider,
+            consumer=_consumer_id(request),
         )
         preflight_error = _preflight_reservation_now(ctx)
         if preflight_error is not None:
@@ -2489,6 +2525,7 @@ async def _litellm_bridge_anthropic_messages_response(
             model=params["model"],
             forecast_usage=forecast_usage,
             provider=provider,
+            consumer=_consumer_id(request),
         ) as ctx:
             transport = await open_wave3_transport(
                 route=route,
@@ -2753,6 +2790,7 @@ async def create_anthropic_messages(
             model=params["model"],
             forecast_usage=_anthropic_forecast_usage(params["messages"], params["max_tokens"]),
             provider=provider,
+            consumer=_consumer_id(request),
         )
         preflight_error = _preflight_reservation_now(ctx)
         if preflight_error is not None:
@@ -2782,6 +2820,7 @@ async def create_anthropic_messages(
             model=params["model"],
             forecast_usage=_anthropic_forecast_usage(params["messages"], params["max_tokens"]),
             provider=provider,
+            consumer=_consumer_id(request),
         ) as ctx:
             if provider == "ollama":
                 result = await chat_client.generate(
@@ -2991,6 +3030,7 @@ async def _litellm_bridge_responses_response(
             model=params["model"],
             forecast_usage=forecast_usage,
             provider=provider,
+            consumer=_consumer_id(request),
         )
         preflight_error = _preflight_reservation_now(ctx)
         if preflight_error is not None:
@@ -3108,6 +3148,7 @@ async def _litellm_bridge_responses_response(
             model=params["model"],
             forecast_usage=forecast_usage,
             provider=provider,
+            consumer=_consumer_id(request),
         ) as ctx:
             transport = await open_wave3_transport(
                 route=route,
@@ -3439,6 +3480,7 @@ async def _litellm_native_responses_response(
             model=prepared.model,
             forecast_usage=forecast_usage,
             provider="jetbrains",
+            consumer=_consumer_id(request),
         )
         iterator = iter_native_responses_sse(
             prepared=prepared,
@@ -3496,6 +3538,7 @@ async def _litellm_native_responses_response(
             model=prepared.model,
             forecast_usage=forecast_usage,
             provider="jetbrains",
+            consumer=_consumer_id(request),
         ):
             return await run_native_responses(
                 prepared=prepared,
@@ -3661,6 +3704,7 @@ async def create_responses(
             model=params["model"],
             forecast_usage=forecast_usage,
             provider=provider,
+            consumer=_consumer_id(request),
         )
         preflight_error = _preflight_reservation_now(ctx)
         if preflight_error is not None:
@@ -3681,6 +3725,7 @@ async def create_responses(
             model=params["model"],
             forecast_usage=forecast_usage,
             provider=provider,
+            consumer=_consumer_id(request),
         ) as ctx:
             if provider == "ollama":
                 result = await chat_client.generate(
@@ -3783,6 +3828,7 @@ async def rerank(
             model=payload.model,
             forecast_usage=NormalizedUsage(rerank_units=1),
             provider=(_rank_cfg or {}).get("provider", "vertex"),
+            consumer=_consumer_id(request),
         ) as ctx:
             try:
                 records_out = await rerank_client.rank(
@@ -3918,6 +3964,7 @@ def create_app(
         allow_headers=["*"],
     )
     bridge_app.add_middleware(BaseHTTPMiddleware, dispatch=_registry_hot_reload_dispatch)
+    bridge_app.add_middleware(BaseHTTPMiddleware, dispatch=_consumer_id_dispatch)
     bridge_app.add_exception_handler(RequestValidationError, validation_exception_handler)
     for route in _ROUTE_SOURCE_APP.router.routes:
         if isinstance(route, APIRoute):

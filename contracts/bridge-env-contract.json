@@ -61,6 +61,7 @@
     "COST_SHORT_WINDOW_SECONDS": {"type": "integer", "min": 1},
     "COST_SHORT_WINDOW_LIMIT_USD": {"type": "budget"},
     "COST_DAILY_LIMIT_USD": {"type": "budget"},
+    "COST_CONSUMER_LIMITS_JSON": {"type": "json"},
     "COST_ADMISSION_WORKERS": {"type": "integer", "min": 1, "max": 64},
     "COST_ADMISSION_TIMEOUT_SECONDS": {"type": "number", "min": 0.5, "max": 30},
     "COST_ADVISORY_LOCK_RETRY_SECONDS": {"type": "number", "min": 0.05, "max": 2},
