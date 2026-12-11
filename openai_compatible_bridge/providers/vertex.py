@@ -82,6 +82,31 @@ _BUILTIN_REGISTRY: dict[str, dict[str, Any]] = {
     },
 }
 
+def _env_bool(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def vertex_disabled() -> bool:
+    """VERTEX_DISABLED: block every Vertex provider model (embeddings too)."""
+    return _env_bool("VERTEX_DISABLED")
+
+
+def vertex_chat_disabled() -> bool:
+    """VERTEX_CHAT_DISABLED (or full disable): block Vertex chat/rerank only."""
+    return vertex_disabled() or _env_bool("VERTEX_CHAT_DISABLED")
+
+
+BLOCKED_VERTEX_MODELS: set[str] = set()
+
+
+def _effective_kind(cfg: dict[str, Any]) -> str:
+    if cfg.get("kind"):
+        return str(cfg["kind"])
+    if cfg.get("provider", "vertex") == "vertex":
+        return _API_DEFAULT_KIND.get(cfg.get("api", ""), "embedding")
+    return "chat"
+
+
 def _build_registry() -> dict[str, dict[str, Any]]:
     """환경변수를 반영한 최종 모델 레지스트리를 빌드한다."""
     registry: dict[str, dict[str, Any]] = {k: dict(v) for k, v in _BUILTIN_REGISTRY.items()}
@@ -160,6 +185,18 @@ def _build_registry() -> dict[str, dict[str, Any]]:
                     f"Model '{model_id}' has invalid Foundry protocol={protocol!r}; "
                     f"must be one of {sorted(_SUPPORTED_FOUNDRY_PROTOCOLS)}"
                 )
+
+    # Fundamental Vertex block, applied after JSON/file/EXTRA merge and
+    # validation so custom registry entries cannot re-add blocked models.
+    BLOCKED_VERTEX_MODELS.clear()
+    if vertex_chat_disabled():
+        for name in list(registry):
+            cfg = registry[name]
+            if cfg.get("provider", "vertex") != "vertex":
+                continue
+            if vertex_disabled() or _effective_kind(cfg) in {"chat", "rerank"}:
+                BLOCKED_VERTEX_MODELS.add(name)
+                registry.pop(name, None)
 
     return registry
 

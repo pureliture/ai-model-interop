@@ -6,6 +6,7 @@
     "VERTEX_PROJECT": {"type": "string"},
     "VERTEX_LOCATION": {"type": "string"},
     "VERTEX_CHAT_DISABLED": {"type": "boolean"},
+    "VERTEX_DISABLED": {"type": "boolean"},
     "VERTEX_TASK_TYPE_DEFAULT": {"type": "enum", "values": ["UNSPECIFIED", "RETRIEVAL_QUERY", "RETRIEVAL_DOCUMENT", "SEMANTIC_SIMILARITY", "CLASSIFICATION", "CLUSTERING", "QUESTION_ANSWERING", "FACT_VERIFICATION", "CODE_RETRIEVAL_QUERY"]},
     "VERTEX_AUTO_TRUNCATE": {"type": "boolean"},
     "BRIDGE_API_KEY": {"type": "secret"},

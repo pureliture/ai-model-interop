@@ -786,6 +786,35 @@ def _env_flag(name: str, *, default: bool = False) -> bool:
         return default
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
+def _vertex_blocked_info(model: str, kind: str, provider: str | None = None) -> tuple[str, str] | None:
+    """(code, message) when a Vertex model/kind is env-blocked, else None.
+
+    provider=None means the build-time blocked set (registry-filtered models);
+    an explicit provider is the resolved-provider fallback at request time.
+    """
+    if provider is None:
+        if model not in _vertex_mod.BLOCKED_VERTEX_MODELS:
+            return None
+        provider = "vertex"
+    if provider != "vertex":
+        return None
+    if _env_flag("VERTEX_DISABLED"):
+        return "vertex_disabled", "Vertex is disabled on this bridge."
+    if kind != "embedding" and _env_flag("VERTEX_CHAT_DISABLED"):
+        return (
+            "vertex_chat_disabled",
+            "Vertex chat/rerank is disabled on this bridge; only Vertex embeddings and non-Vertex providers are allowed.",
+        )
+    return None
+
+
+def _vertex_blocked_openai_response(model: str, kind: str, provider: str | None = None) -> JSONResponse | None:
+    blocked = _vertex_blocked_info(model, kind, provider)
+    if blocked is None:
+        return None
+    code, message = blocked
+    return openai_error_response(message=message, status_code=403, error_type="permission_error", code=code, param="model")
+
 
 def _is_json_schema_response_format(response_format: dict[str, Any] | None) -> bool:
     return isinstance(response_format, dict) and response_format.get("type") == "json_schema"
@@ -1409,6 +1438,10 @@ async def create_embeddings(
             code="invalid_api_key",
         )
 
+    blocked_response = _vertex_blocked_openai_response(payload.model, "embedding")
+    if blocked_response is not None:
+        return blocked_response
+
     allowed = current_allowed_models()
     if payload.model not in allowed:
         return openai_error_response(
@@ -1428,6 +1461,11 @@ async def create_embeddings(
             code="invalid_model",
             param="model",
         )
+    if _embed_cfg is not None:
+        blocked_response = _vertex_blocked_openai_response(payload.model, "embedding", provider=_embed_cfg.get("provider", "vertex"))
+        if blocked_response is not None:
+            return blocked_response
+
 
     if payload.dimensions is not None and payload.dimensions < 1:
         return openai_error_response(
@@ -1797,14 +1835,9 @@ async def create_chat_completions(
             code="invalid_api_key",
         )
 
-    if os.getenv("VERTEX_CHAT_DISABLED", "").strip().lower() in {"1", "true", "yes", "on"}:
-        return openai_error_response(
-            message="Vertex chat is disabled on this bridge; only embeddings are allowed.",
-            status_code=403,
-            error_type="permission_error",
-            code="vertex_chat_disabled",
-            param="model",
-        )
+    blocked_response = _vertex_blocked_openai_response(payload.model, "chat")
+    if blocked_response is not None:
+        return blocked_response
 
     discovered = await request.app.state.junie_discovery.refresh() if payload.model.startswith(JETBRAINS_DYNAMIC_MODEL_PREFIX) else {}
     _chat_cfg, model_error = _resolve_chat_model(payload.model, discovered)
@@ -1826,6 +1859,10 @@ async def create_chat_completions(
             )
 
     provider = (_chat_cfg or {}).get("provider", "vertex")
+    blocked_response = _vertex_blocked_openai_response(payload.model, "chat", provider=provider)
+    if blocked_response is not None:
+        return blocked_response
+
     try:
         _validate_outgoing_messages([_normalize_chat_message(m) for m in payload.messages], provider, _chat_cfg, payload.model)
     except VertexAPIError as exc:
@@ -2722,6 +2759,10 @@ async def create_anthropic_messages(
             message=legacy_parse_error.message, status_code=400, error_type="invalid_request_error"
         )
 
+    blocked = _vertex_blocked_info(model, "chat")
+    if blocked is not None:
+        return anthropic_error_response(message=blocked[1], status_code=403, error_type="permission_error")
+
     cfg: dict[str, Any] | None
     provider_model: str
     if model.startswith(OLLAMA_DYNAMIC_MODEL_PREFIX):
@@ -2793,6 +2834,10 @@ async def create_anthropic_messages(
         provider_model = (cfg or {}).get("provider_model", model)
 
     provider = (cfg or {}).get("provider", "vertex")
+    blocked = _vertex_blocked_info(model, "chat", provider=provider)
+    if blocked is not None:
+        return anthropic_error_response(message=blocked[1], status_code=403, error_type="permission_error")
+
     protocol: str | None = None
     if provider == "jetbrains":
         protocol = (cfg or {}).get("protocol") or infer_jetbrains_protocol(provider_model)
@@ -3712,6 +3757,10 @@ async def create_responses(
             param=exc.param,
         )
 
+    blocked_response = _vertex_blocked_openai_response(params["model"], "chat")
+    if blocked_response is not None:
+        return blocked_response
+
     _chat_cfg, model_error = _resolve_chat_model(params["model"])
     if model_error is not None:
         return model_error
@@ -3729,6 +3778,10 @@ async def create_responses(
             )
 
     provider = (_chat_cfg or {}).get("provider", "vertex")
+    blocked_response = _vertex_blocked_openai_response(params["model"], "chat", provider=provider)
+    if blocked_response is not None:
+        return blocked_response
+
     provider_model = (_chat_cfg or {}).get("provider_model", params["model"])
     protocol: str | None = None
     try:
@@ -3873,6 +3926,10 @@ async def rerank(
             code="invalid_api_key",
         )
 
+    blocked_response = _vertex_blocked_openai_response(payload.model, "rerank")
+    if blocked_response is not None:
+        return blocked_response
+
     if payload.model not in current_allowed_models():
         return openai_error_response(
             message=f"The model '{payload.model}' does not exist.",
@@ -3891,6 +3948,11 @@ async def rerank(
             code="invalid_model",
             param="model",
         )
+    if _rank_cfg is not None:
+        blocked_response = _vertex_blocked_openai_response(payload.model, "rerank", provider=_rank_cfg.get("provider", "vertex"))
+        if blocked_response is not None:
+            return blocked_response
+
 
     if not payload.documents:
         return openai_error_response(
