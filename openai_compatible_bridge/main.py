@@ -1797,6 +1797,15 @@ async def create_chat_completions(
             code="invalid_api_key",
         )
 
+    if os.getenv("VERTEX_CHAT_DISABLED", "").strip().lower() in {"1", "true", "yes", "on"}:
+        return openai_error_response(
+            message="Vertex chat is disabled on this bridge; only embeddings are allowed.",
+            status_code=403,
+            error_type="permission_error",
+            code="vertex_chat_disabled",
+            param="model",
+        )
+
     discovered = await request.app.state.junie_discovery.refresh() if payload.model.startswith(JETBRAINS_DYNAMIC_MODEL_PREFIX) else {}
     _chat_cfg, model_error = _resolve_chat_model(payload.model, discovered)
     if model_error is not None:
