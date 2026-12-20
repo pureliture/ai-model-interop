@@ -2109,6 +2109,84 @@ async def test_ollama_chat_client_stream_chat_normalizes_events(monkeypatch):
     ]
 
 
+def _mock_ollama_stream_client(monkeypatch, lines):
+    import httpx
+    from openai_compatible_bridge.providers.ollama import OllamaChatClient
+
+    class MockStreamResponse:
+        status_code = 200
+
+        async def aiter_lines(self):
+            for line in lines:
+                yield line
+
+        async def aread(self):
+            return b""
+
+    class MockStreamContext:
+        async def __aenter__(self):
+            return MockStreamResponse()
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return None
+
+    class MockAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def stream(self, method, url, *, json=None, headers=None):
+            return MockStreamContext()
+
+        async def aclose(self) -> None:
+            pass
+
+    monkeypatch.setattr(httpx, "AsyncClient", MockAsyncClient)
+    return OllamaChatClient(base_url="http://ollama.test")
+
+
+@pytest.mark.anyio
+async def test_ollama_chat_client_stream_chat_error_line_raises_upstream_error(monkeypatch):
+    import json
+    from openai_compatible_bridge.providers.vertex import VertexAPIError
+
+    client = _mock_ollama_stream_client(monkeypatch, [
+        json.dumps({"message": {"content": "hel"}, "done": False}),
+        json.dumps({"error": "model runner crashed"}),
+    ])
+
+    with pytest.raises(VertexAPIError) as excinfo:
+        async for _event in client.stream_chat(
+            model="llama3.1",
+            messages=[{"role": "user", "content": "hello"}],
+        ):
+            pass
+
+    assert excinfo.value.status_code == 502
+    assert excinfo.value.code == "upstream_stream_error"
+    assert "model runner crashed" in excinfo.value.message
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("done_value", [False, "true", 1], ids=["incomplete", "string_true", "integer_one"])
+async def test_ollama_chat_client_stream_chat_eof_without_done_raises_incomplete_stream(monkeypatch, done_value):
+    import json
+    from openai_compatible_bridge.providers.vertex import VertexAPIError
+
+    client = _mock_ollama_stream_client(monkeypatch, [
+        json.dumps({"message": {"content": "hel"}, "done": done_value}),
+    ])
+
+    with pytest.raises(VertexAPIError) as excinfo:
+        async for _event in client.stream_chat(
+            model="llama3.1",
+            messages=[{"role": "user", "content": "hello"}],
+        ):
+            pass
+
+    assert excinfo.value.status_code == 502
+    assert excinfo.value.code == "incomplete_upstream_stream"
+
+
 @pytest.mark.anyio
 async def test_ollama_chat_client_stream_chat_strips_split_think_block(monkeypatch):
     import json

@@ -96,6 +96,19 @@ def _sse_events(body: str) -> list[dict]:
     return events
 
 
+def _validate_responses_stream_contract(events: list[dict]) -> None:
+    from openai.types.responses import ResponseStreamEvent
+    from pydantic import TypeAdapter
+
+    adapter = TypeAdapter(ResponseStreamEvent)
+    sequence_numbers: list[int] = []
+    for event in events:
+        adapter.validate_python(event)
+        sequence_numbers.append(event["sequence_number"])
+    assert sequence_numbers == sorted(sequence_numbers)
+    assert len(sequence_numbers) == len(set(sequence_numbers))
+
+
 def _namespace_payload() -> dict:
     return {
         "model": "wave3:openai",
@@ -180,7 +193,13 @@ def test_responses_nonstream_wire_response_usage_and_auth(monkeypatch) -> None:
     assert payload["output"][0]["content"] == [
         {"type": "output_text", "text": "bridge ok", "annotations": []}
     ]
-    assert payload["usage"] == {"input_tokens": 4, "output_tokens": 6, "total_tokens": 10}
+    assert payload["usage"] == {
+        "input_tokens": 4,
+        "output_tokens": 6,
+        "total_tokens": 10,
+        "input_tokens_details": {"cached_tokens": 0},
+        "output_tokens_details": {"reasoning_tokens": 0},
+    }
     assert wire == [{"model": "glm-5.3", "messages": [{"role": "user", "content": "hello"}]}]
     assert hits == {"legacy": 0, "litellm": 1}
     assert accounting.records[-1] == NormalizedUsage(prompt_tokens=4, completion_tokens=6, total_tokens=10)
@@ -215,6 +234,7 @@ def test_responses_streaming_events_usage_and_public_model(monkeypatch) -> None:
 
     assert response.status_code == 200
     events = _sse_events(body)
+    _validate_responses_stream_contract(events)
     assert [event["type"] for event in events] == [
         "response.created",
         "response.in_progress",
@@ -233,6 +253,37 @@ def test_responses_streaming_events_usage_and_public_model(monkeypatch) -> None:
     assert events[-1]["response"]["model"] == "wave3:openai"
     assert events[-1]["response"]["usage"]["input_tokens"] == 3
     assert events[-1]["response"]["usage"]["output_tokens"] == 5
+
+
+def test_responses_streaming_length_terminal_is_incomplete_sdk_contract(monkeypatch) -> None:
+    monkeypatch.setenv("LITELLM_BRIDGE_RESPONSES", "1")
+    _register_openai_alias(monkeypatch)
+    usage = {"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8}
+    upstream = (
+        _sse_chunk(delta={"role": "assistant", "content": "truncated"})
+        + _sse_chunk(delta={}, finish_reason="length", usage=usage)
+        + b"data: [DONE]\n\n"
+    )
+
+    def legacy_handler(request):
+        raise AssertionError("legacy transport must not be used")
+
+    def litellm_handler(request):
+        return httpx.Response(200, content=upstream, headers={"content-type": "text/event-stream"})
+
+    client = _make_client(legacy_handler, litellm_handler)
+    with TestClient(_make_app(client)) as test_client:
+        with test_client.stream(
+            "POST", "/v1/responses", json={"model": "wave3:openai", "input": "hello", "stream": True}
+        ) as response:
+            body = "".join(response.iter_text())
+
+    assert response.status_code == 200
+    events = _sse_events(body)
+    _validate_responses_stream_contract(events)
+    assert events[-1]["type"] == "response.incomplete"
+    assert events[-1]["response"]["status"] == "incomplete"
+    assert events[-1]["response"]["incomplete_details"] == {"reason": "max_output_tokens"}
 
 
 def test_responses_namespace_tool_wire_restore_and_conversation_replay(monkeypatch) -> None:
@@ -285,7 +336,9 @@ def test_responses_namespace_tool_wire_restore_and_conversation_replay(monkeypat
         assert tool_item["namespace"] == "collaboration"
         assert tool_item["name"] == "spawn_agent"
         assert json.loads(tool_item["arguments"]) == {"task": "x"}
-        assert "tools" not in first_payload
+        assert first_payload["parallel_tool_calls"] is True
+        assert first_payload["tool_choice"] == _namespace_payload()["tool_choice"]
+        assert first_payload["tools"] == _namespace_payload()["tools"]
 
         second = test_client.post(
             "/v1/responses",

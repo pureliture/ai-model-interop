@@ -19,6 +19,7 @@ from openai_compatible_bridge.core.conversation_state import (
 )
 from openai_compatible_bridge.core.cost_tracking import NormalizedUsage
 from openai_compatible_bridge.core.images import data_url, normalize_content
+from openai_compatible_bridge.core.tool_message_ordering import order_tool_messages_by_call_slots
 from openai_compatible_bridge.providers.vertex import (
     VertexAPIError,
     _extract_message_text,
@@ -364,6 +365,7 @@ def _google_contents_and_system(
     state_cache: ConversationStateCache | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     """Map OpenAI messages to Google GenerateContent contents/systemInstruction."""
+    messages = order_tool_messages_by_call_slots(messages)
     contents: list[dict[str, Any]] = []
     system_parts: list[dict[str, str]] = []
     tool_names: dict[str, str] = {}

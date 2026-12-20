@@ -408,6 +408,7 @@ async def iter_ollama_chat_events(
             event = postprocessor.feed(data)
             if event is not None:
                 yield event
+        postprocessor.ensure_complete()
     except VertexAPIError:
         raise
     except (CostBudgetExceeded, CostConfigError, CostSubsystemUnhealthy):

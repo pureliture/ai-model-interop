@@ -18,10 +18,12 @@ from openai_compatible_bridge.core.conversation_state import (
 from openai_compatible_bridge.core.cost_tracking import NormalizedUsage
 from openai_compatible_bridge.core.http_timeout import http_timeout_seconds
 from openai_compatible_bridge.core.embedding_resilience import EmbeddingRetryPolicy, embedding_max_inflight
+from openai_compatible_bridge.core.errors import VertexAPIError
 from openai_compatible_bridge.core.provider_adapter import (
     map_http_error_for_provider,
     parse_vertex_usage,
 )
+from openai_compatible_bridge.core.tool_message_ordering import order_tool_messages_by_call_slots
 
 CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 VERTEX_PROJECT = os.getenv("VERTEX_PROJECT")
@@ -296,18 +298,6 @@ def allowed_models() -> set[str]:
 # ---------------------------------------------------------------------------
 # Utilities
 # ---------------------------------------------------------------------------
-
-class VertexAPIError(Exception):
-    def __init__(self, status_code: int, message: str, code: str | None = None, raw: Any = None,
-                 stage: str | None = None, upstream_status: int | None = None):
-        super().__init__(message)
-        self.status_code = status_code
-        self.message = message
-        self.code = code
-        self.raw = raw
-        self.stage = stage
-        self.upstream_status = upstream_status
-
 
 def _parse_vertex_error(resp: httpx.Response) -> VertexAPIError:
     """Vertex AI HTTP 에러 응답(4xx/5xx)을 VertexAPIError로 변환한다.
@@ -770,6 +760,25 @@ def _map_finish_reason(vertex_reason: str) -> str:
     }.get(vertex_reason, "stop")
 
 
+def _prompt_feedback_block_reason(payload: Any) -> str | None:
+    if not isinstance(payload, dict):
+        return None
+    feedback = payload.get("promptFeedback")
+    if not isinstance(feedback, dict):
+        return None
+    reason = feedback.get("blockReason")
+    return str(reason) if reason else None
+
+
+def _usage_shape_from_metadata(usage_meta: Any) -> dict[str, int]:
+    usage_meta = usage_meta if isinstance(usage_meta, dict) else {}
+    return {
+        "prompt_tokens": int(usage_meta.get("promptTokenCount", 0) or 0),
+        "completion_tokens": int(usage_meta.get("candidatesTokenCount", 0) or 0),
+        "total_tokens": int(usage_meta.get("totalTokenCount", 0) or 0),
+    }
+
+
 def _extract_message_text(content: Any) -> str:
     """OpenAI 메시지 content(str 또는 parts list)에서 텍스트를 추출한다."""
     if isinstance(content, str):
@@ -846,6 +855,25 @@ def _parse_stream_chunk(chunk: dict[str, Any]) -> tuple[str, str | None, dict[st
     delta_text = ""
     finish_reason: str | None = None
 
+    if isinstance(chunk, dict):
+        error_obj = chunk.get("error")
+        if isinstance(error_obj, dict):
+            raw_code = error_obj.get("code")
+            try:
+                upstream_status = int(raw_code)
+            except (TypeError, ValueError):
+                upstream_status = 0
+            status_code = upstream_status if 400 <= upstream_status <= 599 else 502
+            code = error_obj.get("status") or (str(raw_code) if raw_code is not None else "upstream_stream_error")
+            message = str(error_obj.get("message") or "Vertex AI stream failed")
+            raise VertexAPIError(
+                status_code,
+                message,
+                code=str(code),
+                raw=chunk,
+                stage="provider_sse_error",
+            )
+
     candidates = chunk.get("candidates", []) if isinstance(chunk, dict) else []
     if candidates:
         candidate = candidates[0] or {}
@@ -858,14 +886,13 @@ def _parse_stream_chunk(chunk: dict[str, Any]) -> tuple[str, str | None, dict[st
         if raw_finish:
             finish_reason = _map_finish_reason(raw_finish)
 
+    if _prompt_feedback_block_reason(chunk):
+        finish_reason = "content_filter"
+
     usage: dict[str, Any] | None = None
     usage_meta = chunk.get("usageMetadata") if isinstance(chunk, dict) else None
     if isinstance(usage_meta, dict) and usage_meta:
-        usage = {
-            "prompt_tokens": int(usage_meta.get("promptTokenCount", 0) or 0),
-            "completion_tokens": int(usage_meta.get("candidatesTokenCount", 0) or 0),
-            "total_tokens": int(usage_meta.get("totalTokenCount", 0) or 0),
-        }
+        usage = _usage_shape_from_metadata(usage_meta)
 
     return delta_text, finish_reason, usage
 
@@ -1064,6 +1091,7 @@ class VertexChatClient:
         tool_calls id에서 역조회, 없으면 tool_call_id를 name으로 사용).
         """
         # --- 메시지 매핑 ---
+        messages = order_tool_messages_by_call_slots(messages)
         system_parts: list[dict[str, Any]] = []
         contents: list[dict[str, Any]] = []
 
@@ -1127,9 +1155,13 @@ class VertexChatClient:
                     response_obj = raw_content
                 if not isinstance(response_obj, dict):
                     response_obj = {"content": response_obj}
-                contents.append(
-                    {"role": "user", "parts": [{"functionResponse": {"name": name, "response": response_obj}}]}
-                )
+                part = {"functionResponse": {"name": name, "response": response_obj}}
+                if contents and contents[-1]["role"] == "user" and all(
+                    "functionResponse" in previous for previous in contents[-1]["parts"]
+                ):
+                    contents[-1]["parts"].append(part)
+                else:
+                    contents.append({"role": "user", "parts": [part]})
             else:
                 from openai_compatible_bridge.core.images import normalize_content
                 blocks = normalize_content(raw_content)
@@ -1291,6 +1323,12 @@ class VertexChatClient:
         # --- 응답 파싱 ---
         candidates = data.get("candidates", [])
         if not candidates:
+            if _prompt_feedback_block_reason(data):
+                return {
+                    "text": "",
+                    "finish_reason": "content_filter",
+                    "usage": _usage_shape_from_metadata(data.get("usageMetadata")),
+                }
             raise VertexAPIError(502, "Malformed Vertex AI response: no candidates", code="bad_gateway")
 
         candidate = candidates[0]
@@ -1308,18 +1346,11 @@ class VertexChatClient:
         finish_reason = tool_finish or _map_finish_reason(candidate.get("finishReason", "STOP"))
 
         usage_meta = data.get("usageMetadata", {}) or {}
-        prompt_tokens = int(usage_meta.get("promptTokenCount", 0) or 0)
-        completion_tokens = int(usage_meta.get("candidatesTokenCount", 0) or 0)
-        total_tokens = int(usage_meta.get("totalTokenCount", 0) or 0)
 
         result: dict[str, Any] = {
             "text": text_out,
             "finish_reason": finish_reason,
-            "usage": {
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": total_tokens,
-            },
+            "usage": _usage_shape_from_metadata(usage_meta),
         }
         if tool_calls:
             result["tool_calls"] = tool_calls

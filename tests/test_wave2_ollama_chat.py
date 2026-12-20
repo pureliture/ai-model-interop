@@ -263,6 +263,61 @@ def test_native_stream_wire_terminal_usage_and_external_split_think_stripping(mo
     assert accounting.records == [NormalizedUsage(prompt_tokens=3, completion_tokens=5, total_tokens=8)]
 
 
+def test_native_stream_midstream_error_line_returns_sse_error(monkeypatch) -> None:
+    monkeypatch.setenv("LITELLM_CHAT_PROVIDERS", "ollama")
+    rows = [
+        {"model": "qwen3.5:cloud", "message": {"role": "assistant", "content": "hel"}, "done": False},
+        {"error": "model runner crashed"},
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "application/x-ndjson"}, content=_ndjson(rows))
+
+    upstream = _native_client(handler)
+    with TestClient(_make_app(upstream)) as client:
+        response = client.post("/v1/chat/completions", json=_chat_payload(stream=True))
+
+    assert response.status_code == 200, response.text
+    events, done = _sse_lines(response.text)
+    assert done is True
+    errors = [event["error"] for event in events if "error" in event]
+    assert len(errors) == 1
+    assert errors[0]["code"] == "upstream_stream_error"
+    assert "model runner crashed" in errors[0]["message"]
+    assert not any(
+        choice.get("finish_reason") == "stop"
+        for event in events
+        for choice in event.get("choices", [])
+    )
+
+
+@pytest.mark.parametrize("done_value", [False, "true", 1], ids=["incomplete", "string_true", "integer_one"])
+def test_native_stream_eof_without_done_returns_sse_error(monkeypatch, done_value) -> None:
+    monkeypatch.setenv("LITELLM_CHAT_PROVIDERS", "ollama")
+    rows = [
+        {"model": "qwen3.5:cloud", "message": {"role": "assistant", "content": "hel"}, "done": done_value},
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "application/x-ndjson"}, content=_ndjson(rows))
+
+    upstream = _native_client(handler)
+    with TestClient(_make_app(upstream)) as client:
+        response = client.post("/v1/chat/completions", json=_chat_payload(stream=True))
+
+    assert response.status_code == 200, response.text
+    events, done = _sse_lines(response.text)
+    assert done is True
+    errors = [event["error"] for event in events if "error" in event]
+    assert len(errors) == 1
+    assert errors[0]["code"] == "incomplete_upstream_stream"
+    assert not any(
+        choice.get("finish_reason") == "stop"
+        for event in events
+        for choice in event.get("choices", [])
+    )
+
+
 def test_native_json_schema_mismatch_returns_502_without_raw_content_and_records_usage(monkeypatch) -> None:
     monkeypatch.setenv("LITELLM_CHAT_PROVIDERS", "ollama")
     monkeypatch.delenv("STRUCTURED_OUTPUT_REPAIR_ENABLED", raising=False)

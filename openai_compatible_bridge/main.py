@@ -3024,12 +3024,21 @@ def _wave3_response_text(response_payload: dict[str, Any]) -> str:
 
 
 
-def _wave3_canonical_responses_payload(response_payload: dict[str, Any]) -> dict[str, Any]:
+def _wave3_canonical_responses_payload(
+    response_payload: dict[str, Any],
+    *,
+    parallel_tool_calls: bool = True,
+    tool_choice: Any = "auto",
+    tools: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     canonical: dict[str, Any] = {}
     for key in ("id", "object", "created_at", "status", "model", "output", "usage", "incomplete_details"):
         if key in response_payload:
             canonical[key] = copy.deepcopy(response_payload[key])
     canonical["output_text"] = _wave3_response_text(response_payload)
+    canonical["parallel_tool_calls"] = parallel_tool_calls
+    canonical["tool_choice"] = copy.deepcopy(tool_choice)
+    canonical["tools"] = copy.deepcopy(tools or [])
     usage = canonical.get("usage")
     if isinstance(usage, dict):
         canonical_usage: dict[str, Any] = {
@@ -3039,9 +3048,12 @@ def _wave3_canonical_responses_payload(response_payload: dict[str, Any]) -> dict
         canonical_usage["total_tokens"] = int(
             usage.get("total_tokens") or canonical_usage["input_tokens"] + canonical_usage["output_tokens"]
         )
-        for key in ("input_tokens_details", "output_tokens_details"):
-            if isinstance(usage.get(key), dict):
-                canonical_usage[key] = copy.deepcopy(usage[key])
+        input_details = copy.deepcopy(usage.get("input_tokens_details")) if isinstance(usage.get("input_tokens_details"), dict) else {}
+        output_details = copy.deepcopy(usage.get("output_tokens_details")) if isinstance(usage.get("output_tokens_details"), dict) else {}
+        input_details.setdefault("cached_tokens", 0)
+        output_details.setdefault("reasoning_tokens", 0)
+        canonical_usage["input_tokens_details"] = input_details
+        canonical_usage["output_tokens_details"] = output_details
         canonical["usage"] = canonical_usage
     return canonical
 
@@ -3212,6 +3224,14 @@ async def _litellm_bridge_responses_response(
         async def event_generator():
             terminal_response: dict[str, Any] | None = None
             terminal_conversation_state: dict[str, Any] = {"tool_calls": [], "google_call_parts": {}}
+            sequence_number = 0
+
+            def next_sequence_number() -> int:
+                nonlocal sequence_number
+                sequence = sequence_number
+                sequence_number += 1
+                return sequence
+
             try:
                 async for event in stream:
                     payload = _wave3_plain_json(event)
@@ -3220,10 +3240,21 @@ async def _litellm_bridge_responses_response(
                     event_type = str(payload.get("type") or "")
                     response_payload = payload.get("response")
                     if isinstance(response_payload, dict):
-                        response_payload = _wave3_canonical_responses_payload(response_payload)
+                        response_payload = _wave3_canonical_responses_payload(
+                            response_payload,
+                            parallel_tool_calls=params.get("parallel_tool_calls") if params.get("parallel_tool_calls") is not None else True,
+                            tool_choice=params.get("responses_tool_choice", "auto"),
+                            tools=params.get("responses_tools") or [],
+                        )
                         response_payload["id"] = stream_response_id
                         response_payload["model"] = params["model"]
                         payload["response"] = response_payload
+                    if (
+                        event_type in {"response.output_text.delta", "response.output_text.done"}
+                        and payload.get("logprobs") is None
+                    ):
+                        payload["logprobs"] = []
+                    payload["sequence_number"] = next_sequence_number()
                     if event_type in {"response.completed", "response.incomplete", "response.failed"}:
                         if isinstance(response_payload, dict):
                             terminal_response = response_payload
@@ -3240,6 +3271,7 @@ async def _litellm_bridge_responses_response(
                 yield responses_sse_event(
                     "error",
                     {"error": {"type": "rate_limit_error" if isinstance(exc, CostBudgetExceeded) else "api_error", "message": str(exc), "code": None}},
+                    sequence_number=next_sequence_number(),
                 )
             except Exception as exc:
                 mapped = map_wave3_exception(transport, exc)
@@ -3248,6 +3280,7 @@ async def _litellm_bridge_responses_response(
                     yield responses_sse_event(
                         "error",
                         {"error": {"type": map_vertex_status_to_openai_type(mapped.status_code), "message": mapped.message, "code": mapped.code}},
+                        sequence_number=next_sequence_number(),
                     )
                 else:
                     raise
@@ -3325,7 +3358,12 @@ async def _litellm_bridge_responses_response(
             response_payload = _wave3_plain_json(response_obj)
             if not isinstance(response_payload, dict):
                 raise VertexAPIError(502, "LiteLLM returned a malformed Responses payload.", code="bad_gateway")
-            response_payload = _wave3_canonical_responses_payload(response_payload)
+            response_payload = _wave3_canonical_responses_payload(
+                response_payload,
+                parallel_tool_calls=params.get("parallel_tool_calls") if params.get("parallel_tool_calls") is not None else True,
+                tool_choice=params.get("responses_tool_choice", "auto"),
+                tools=params.get("responses_tools") or [],
+            )
             response_payload["model"] = params["model"]
             response_id = new_response_id()
             response_payload["id"] = response_id
@@ -3455,6 +3493,9 @@ async def _responses_stream(
             model=params["model"],
             custom_tool_names=params.get("custom_tool_names"),
             tool_bindings=params.get("_responses_tool_bindings"),
+            parallel_tool_calls=params.get("parallel_tool_calls") if params.get("parallel_tool_calls") is not None else True,
+            tool_choice=params.get("responses_tool_choice", "auto"),
+            tools=params.get("responses_tools") or [],
         )
         accumulated_text_parts: list[str] = []
 
@@ -3493,6 +3534,7 @@ async def _responses_stream(
                         "code": err_obj.get("code"),
                     }
                 },
+                sequence_number=state.next_sequence_number(),
             )
             return
         except VertexAPIError as exc:
@@ -3506,6 +3548,7 @@ async def _responses_stream(
                         "code": exc.code,
                     }
                 },
+                sequence_number=state.next_sequence_number(),
             )
             return
         except Exception as exc:
@@ -3900,6 +3943,9 @@ async def create_responses(
                 response_id=response_id,
                 custom_tool_names=params.get("custom_tool_names"),
                 tool_bindings=params.get("_responses_tool_bindings"),
+                parallel_tool_calls=params.get("parallel_tool_calls") if params.get("parallel_tool_calls") is not None else True,
+                tool_choice=params.get("responses_tool_choice", "auto"),
+                tools=params.get("responses_tools") or [],
             )
     except (CostBudgetExceeded, CostConfigError, CostSubsystemUnhealthy) as exc:
         return _cost_tracking_error_response(exc)

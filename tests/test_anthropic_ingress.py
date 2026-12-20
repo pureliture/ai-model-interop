@@ -59,6 +59,104 @@ def _app_with(chat_client):
 # ---------------------------------------------------------------------------
 
 
+def _parse_anthropic_sse(chunks: list[str]) -> list[tuple[str, dict]]:
+    frames: list[tuple[str, dict]] = []
+    for block in "".join(chunks).strip().split("\n\n"):
+        if not block.strip():
+            continue
+        event_name = None
+        data = None
+        for line in block.splitlines():
+            if line.startswith("event:"):
+                event_name = line[len("event:"):].strip()
+            elif line.startswith("data:"):
+                data = json.loads(line[len("data:"):].strip())
+        frames.append((event_name, data))
+    return frames
+
+
+def _validate_anthropic_stream_contract(frames: list[tuple[str, dict]]) -> None:
+    from anthropic.types import MessageStreamEvent
+    from pydantic import TypeAdapter
+
+    adapter = TypeAdapter(MessageStreamEvent)
+    started: list[int] = []
+    stopped: list[int] = []
+    for event_name, payload in frames:
+        assert event_name == payload["type"]
+        adapter.validate_python(payload)
+        if payload["type"] == "content_block_start":
+            started.append(payload["index"])
+        elif payload["type"] == "content_block_stop":
+            stopped.append(payload["index"])
+    assert started == stopped
+
+
+def test_anthropic_sdk_stream_contract_text_events_and_block_balance():
+    state = AnthropicStreamState(message_id="msg_contract_text", model="m")
+    chunks = state.feed({"delta_text": "hello", "finish_reason": None, "usage": None})
+    chunks.extend(state.finish(prompt_tokens=1, completion_text="hello"))
+    frames = _parse_anthropic_sse(chunks)
+
+    _validate_anthropic_stream_contract(frames)
+    assert frames[0][0] == "message_start"
+    assert frames[1][0] == "content_block_start"
+    assert frames[1][1]["index"] == 0
+    assert frames[1][1]["content_block"] == {"type": "text", "text": ""}
+    assert frames[-2][0] == "message_delta"
+    assert frames[-1][0] == "message_stop"
+
+
+def test_anthropic_sdk_stream_contract_tool_only_events_and_block_balance():
+    state = AnthropicStreamState(message_id="msg_contract_tool", model="m")
+    chunks = state.feed({
+        "delta_text": "",
+        "delta_tool_calls": [{
+            "index": 0,
+            "id": "call_weather",
+            "function": {"name": "get_weather", "arguments": '{"city":"Seoul"}'},
+        }],
+        "finish_reason": "tool_calls",
+        "usage": {"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8},
+    })
+    chunks.extend(state.finish(prompt_tokens=3, completion_text=""))
+    frames = _parse_anthropic_sse(chunks)
+
+    _validate_anthropic_stream_contract(frames)
+    block_starts = [payload for _name, payload in frames if payload["type"] == "content_block_start"]
+    assert len(block_starts) == 1
+    assert block_starts[0]["index"] == 0
+    assert block_starts[0]["content_block"]["type"] == "tool_use"
+    assert not any(
+        payload["content_block"].get("type") == "text"
+        for payload in block_starts
+    )
+
+
+def test_anthropic_sdk_stream_contract_mixed_text_then_tool_indexes():
+    state = AnthropicStreamState(message_id="msg_contract_mixed", model="m")
+    chunks = state.feed({"delta_text": "checking", "finish_reason": None, "usage": None})
+    chunks.extend(state.feed({
+        "delta_text": "",
+        "delta_tool_calls": [{
+            "index": 0,
+            "id": "call_weather",
+            "function": {"name": "get_weather", "arguments": '{"city":"Seoul"}'},
+        }],
+        "finish_reason": "tool_calls",
+        "usage": {"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8},
+    }))
+    chunks.extend(state.finish(prompt_tokens=3, completion_text="checking"))
+    frames = _parse_anthropic_sse(chunks)
+
+    _validate_anthropic_stream_contract(frames)
+    starts = [payload for _name, payload in frames if payload["type"] == "content_block_start"]
+    stops = [payload for _name, payload in frames if payload["type"] == "content_block_stop"]
+    assert [payload["index"] for payload in starts] == [0, 1]
+    assert [payload["index"] for payload in stops] == [0, 1]
+    assert [payload["content_block"]["type"] for payload in starts] == ["text", "tool_use"]
+
+
 def test_parse_basic_text_request():
     params = parse_anthropic_chat_params(
         {
@@ -151,6 +249,41 @@ def test_openai_result_to_anthropic_maps_tools_and_stop():
     assert body["content"][0]["type"] == "tool_use"
     assert body["content"][0]["input"] == {"city": "Seoul"}
     assert body["usage"] == {"input_tokens": 3, "output_tokens": 5}
+
+
+def test_openai_result_to_anthropic_maps_content_filter_to_refusal_contract():
+    from anthropic.types import Message
+
+    body = openai_result_to_anthropic(
+        {
+            "text": "blocked partial answer",
+            "finish_reason": "content_filter",
+            "usage": {"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8},
+        },
+        model="m",
+        message_id=new_anthropic_message_id(),
+    )
+
+    validated = Message.model_validate(body)
+    assert validated.stop_reason == "refusal"
+    assert validated.stop_details is not None
+    assert validated.stop_details.type == "refusal"
+
+
+def test_stream_state_content_filter_maps_to_refusal_contract():
+    state = AnthropicStreamState(message_id="msg_content_filter", model="m")
+    chunks = state.feed({
+        "delta_text": "partial",
+        "finish_reason": "content_filter",
+        "usage": {"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8},
+    })
+    chunks.extend(state.finish(prompt_tokens=3, completion_text="partial"))
+    frames = _parse_anthropic_sse(chunks)
+
+    _validate_anthropic_stream_contract(frames)
+    message_delta = next(payload for _name, payload in frames if payload["type"] == "message_delta")
+    assert message_delta["delta"]["stop_reason"] == "refusal"
+    assert message_delta["delta"]["stop_details"]["type"] == "refusal"
 
 
 def test_stream_state_text_and_tool_buffering():

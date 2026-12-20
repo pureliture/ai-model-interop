@@ -81,7 +81,13 @@ def test_codex_to_claude_non_stream_and_sse_stream() -> None:
             assert data["output_text"] == "Refactored UserService."
             assert data["output"][0]["type"] == "message"
             assert data["output"][0]["content"][0]["text"] == "Refactored UserService."
-            assert data["usage"] == {"input_tokens": 11, "output_tokens": 7, "total_tokens": 18}
+            assert data["usage"] == {
+                "input_tokens": 11,
+                "output_tokens": 7,
+                "total_tokens": 18,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens_details": {"reasoning_tokens": 0},
+            }
 
             # Verify upstream Anthropic request passes effort through without budget/max_tokens rewrite
             assert captured_bodies[0]["system"] == "You are Codex."
@@ -116,6 +122,55 @@ def test_codex_to_claude_non_stream_and_sse_stream() -> None:
             assert "response.output_text.done" in events
             assert "response.output_item.done" in events
             assert events[-1] == "response.completed"
+    finally:
+        asyncio.run(jb.close())
+
+
+def test_responses_route_nonstream_echoes_sdk_contract_tool_fields() -> None:
+    from openai.types.responses import Response
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "content": [{"type": "text", "text": "tool contract ok"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 5, "output_tokens": 3},
+            },
+        )
+
+    jb = JetBrainsChatClient(base_url="https://grazie.test", token="jb-token")
+    asyncio.run(jb.http.aclose())
+    jb.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    app = _make_app(jb)
+    tools = [{
+        "type": "function",
+        "name": "lookup",
+        "description": "Look up a value.",
+        "parameters": {"type": "object", "properties": {}},
+    }]
+
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                "/v1/responses",
+                json={
+                    "model": "jetbrains:claude-sonnet-4-5",
+                    "input": "hello",
+                    "tools": tools,
+                    "tool_choice": {"type": "function", "name": "lookup"},
+                },
+            )
+        assert response.status_code == 200, response.text
+        data = response.json()
+        validated = Response.model_validate(data)
+        assert validated.parallel_tool_calls is True
+        assert validated.tool_choice.type == "function"
+        assert validated.tool_choice.name == "lookup"
+        assert len(validated.tools) == 1
+        assert validated.tools[0].name == "lookup"
+        assert validated.usage.input_tokens_details.cached_tokens == 0
+        assert validated.usage.output_tokens_details.reasoning_tokens == 0
     finally:
         asyncio.run(jb.close())
 

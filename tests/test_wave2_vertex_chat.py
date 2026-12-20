@@ -375,6 +375,92 @@ def test_native_generate_content_stream_contract_and_thought_usage(monkeypatch) 
     assert accounting.records == [NormalizedUsage(prompt_tokens=1, completion_tokens=7, total_tokens=8)]
 
 
+def test_native_generate_content_prompt_feedback_block_returns_content_filter(monkeypatch) -> None:
+    monkeypatch.setenv("LITELLM_CHAT_PROVIDERS", "vertex")
+    _register_generate_alias(monkeypatch)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={
+            "promptFeedback": {"blockReason": "PROHIBITED_CONTENT"},
+            "usageMetadata": {"promptTokenCount": 3, "totalTokenCount": 3},
+        })
+
+    upstream = _native_client(handler)
+    with TestClient(_make_app(upstream)) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            json={"model": "wave2:gemini", "messages": [{"role": "user", "content": "hi"}]},
+        )
+
+    assert response.status_code == 200, response.text
+    choice = response.json()["choices"][0]
+    assert choice["finish_reason"] == "content_filter"
+    assert choice["message"]["content"] == ""
+
+
+def test_native_stream_prompt_feedback_block_returns_content_filter(monkeypatch) -> None:
+    monkeypatch.setenv("LITELLM_CHAT_PROVIDERS", "vertex")
+    _register_generate_alias(monkeypatch)
+    wire = (
+        b'data: {"promptFeedback":{"blockReason":"SAFETY"},'
+        b'"usageMetadata":{"promptTokenCount":3,"totalTokenCount":3}}\n\n'
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=wire)
+
+    upstream = _native_client(handler)
+    with TestClient(_make_app(upstream)) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            json={"model": "wave2:gemini", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+        )
+
+    assert response.status_code == 200, response.text
+    events, done = _sse_lines(response.text)
+    assert done is True
+    finish_reasons = [
+        choice.get("finish_reason")
+        for event in events
+        for choice in event.get("choices", [])
+        if choice.get("finish_reason") is not None
+    ]
+    assert finish_reasons == ["content_filter"]
+    assert not any("error" in event for event in events)
+
+
+def test_native_stream_midstream_error_chunk_returns_sse_error(monkeypatch) -> None:
+    monkeypatch.setenv("LITELLM_CHAT_PROVIDERS", "vertex")
+    _register_generate_alias(monkeypatch)
+    wire = (
+        b'data: {"candidates":[{"content":{"parts":[{"text":"he"}],"role":"model"}}]}\n\n'
+        b'data: {"error":{"code":500,"message":"internal upstream failure","status":"INTERNAL"}}\n\n'
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=wire)
+
+    upstream = _native_client(handler)
+    with TestClient(_make_app(upstream)) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            json={"model": "wave2:gemini", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+        )
+
+    assert response.status_code == 200, response.text
+    events, done = _sse_lines(response.text)
+    assert done is True
+    errors = [event["error"] for event in events if "error" in event]
+    assert len(errors) == 1
+    assert errors[0]["code"] == "INTERNAL"
+    assert "internal upstream failure" in errors[0]["message"]
+    assert not any(
+        choice.get("finish_reason") == "stop"
+        for event in events
+        for choice in event.get("choices", [])
+    )
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_native_upstream_error_status_code_and_adc_token_redaction(monkeypatch, stream: bool) -> None:
     monkeypatch.setenv("LITELLM_CHAT_PROVIDERS", "vertex")

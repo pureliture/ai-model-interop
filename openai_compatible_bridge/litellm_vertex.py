@@ -44,6 +44,7 @@ from openai_compatible_bridge.providers.vertex import (
     _extract_message_text,
     _map_finish_reason,
     _parse_stream_chunk,
+    _prompt_feedback_block_reason,
 )
 
 _NATIVE_PROVIDER = "vertex"
@@ -385,6 +386,12 @@ def _normalize_generate_payload(payload: Any, messages: list[dict[str, Any]]) ->
         raise VertexAPIError(502, "Invalid JSON from Vertex AI: non-object payload", code="bad_gateway")
     candidates = payload.get("candidates", [])
     if not isinstance(candidates, list) or not candidates:
+        if _prompt_feedback_block_reason(payload):
+            return {
+                "text": "",
+                "finish_reason": "content_filter",
+                "usage": _generate_usage_shape(payload),
+            }
         raise VertexAPIError(502, "Malformed Vertex AI response: no candidates", code="bad_gateway")
     candidate = candidates[0] if isinstance(candidates[0], dict) else {}
     content_obj = candidate.get("content", {}) if isinstance(candidate.get("content"), dict) else {}

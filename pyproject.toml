@@ -37,6 +37,7 @@ pythonpath = ["."]
 
 [dependency-groups]
 dev = [
+    "anthropic==2.21.0",
     "openai>=2.41.0",
     "pytest>=9.0.3",
 ]
