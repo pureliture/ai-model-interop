@@ -45,6 +45,7 @@ from openai_compatible_bridge.providers.vertex import (
     _map_finish_reason,
     _parse_stream_chunk,
     _prompt_feedback_block_reason,
+    _usage_shape_from_metadata,
 )
 
 _NATIVE_PROVIDER = "vertex"
@@ -372,13 +373,9 @@ def _successful_wire_payload(handler: MeteredLiteLLMHTTPHandler) -> Any:
     return payload if isinstance(payload, dict) else _WIRE_PAYLOAD_MISSING
 
 
-def _generate_usage_shape(payload: Mapping[str, Any]) -> dict[str, int]:
+def _generate_usage_shape(payload: Mapping[str, Any]) -> dict[str, Any]:
     usage_meta = payload.get("usageMetadata") if isinstance(payload.get("usageMetadata"), dict) else {}
-    return {
-        "prompt_tokens": int(usage_meta.get("promptTokenCount", 0) or 0),
-        "completion_tokens": int(usage_meta.get("candidatesTokenCount", 0) or 0),
-        "total_tokens": int(usage_meta.get("totalTokenCount", 0) or 0),
-    }
+    return _usage_shape_from_metadata(usage_meta)
 
 
 def _normalize_generate_payload(payload: Any, messages: list[dict[str, Any]]) -> dict[str, Any]:

@@ -770,13 +770,17 @@ def _prompt_feedback_block_reason(payload: Any) -> str | None:
     return str(reason) if reason else None
 
 
-def _usage_shape_from_metadata(usage_meta: Any) -> dict[str, int]:
+def _usage_shape_from_metadata(usage_meta: Any) -> dict[str, Any]:
     usage_meta = usage_meta if isinstance(usage_meta, dict) else {}
-    return {
+    usage: dict[str, Any] = {
         "prompt_tokens": int(usage_meta.get("promptTokenCount", 0) or 0),
         "completion_tokens": int(usage_meta.get("candidatesTokenCount", 0) or 0),
         "total_tokens": int(usage_meta.get("totalTokenCount", 0) or 0),
     }
+    reasoning_tokens = usage_meta.get("thoughtsTokenCount")
+    if type(reasoning_tokens) is int and reasoning_tokens >= 0:
+        usage["completion_tokens_details"] = {"reasoning_tokens": reasoning_tokens}
+    return usage
 
 
 def _extract_message_text(content: Any) -> str:

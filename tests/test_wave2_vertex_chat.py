@@ -96,12 +96,15 @@ def _register_openapi_alias(monkeypatch, **overrides) -> dict:
     return cfg
 
 
-def _generate_payload(*, text: str = "native ok") -> dict:
+def _generate_payload(*, text: str = "native ok", thoughts_token_count: int | None = None) -> dict:
+    usage_metadata = {"promptTokenCount": 4, "candidatesTokenCount": 6, "totalTokenCount": 10}
+    if thoughts_token_count is not None:
+        usage_metadata["thoughtsTokenCount"] = thoughts_token_count
     return {
         "candidates": [
             {"content": {"parts": [{"text": text}], "role": "model"}, "finishReason": "STOP"}
         ],
-        "usageMetadata": {"promptTokenCount": 4, "candidatesTokenCount": 6, "totalTokenCount": 10},
+        "usageMetadata": usage_metadata,
     }
 
 
@@ -181,6 +184,7 @@ def test_native_generate_content_nonstream_wire_contract_and_usage(monkeypatch) 
 
     assert response.status_code == 200, response.text
     assert response.json()["choices"][0]["message"]["content"] == "native ok"
+    assert response.json()["usage"] == {"prompt_tokens": 4, "completion_tokens": 6, "total_tokens": 10}
     assert len(captured) == 1
     request = captured[0]
     assert request.url.path.endswith("/publishers/google/models/gemini-2.5-flash:generateContent")
@@ -228,7 +232,7 @@ def test_native_generate_content_replays_thought_signature_state() -> None:
                 ],
                 "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 2, "totalTokenCount": 3},
             },
-            _generate_payload(text="followup ok"),
+            _generate_payload(text="followup ok", thoughts_token_count=5),
         ])
 
         def handler(request: httpx.Request) -> httpx.Response:
@@ -260,6 +264,12 @@ def test_native_generate_content_replays_thought_signature_state() -> None:
                 ],
             )
             assert second["text"] == "followup ok"
+            assert second["usage"] == {
+                "prompt_tokens": 4,
+                "completion_tokens": 6,
+                "total_tokens": 10,
+                "completion_tokens_details": {"reasoning_tokens": 5},
+            }
         finally:
             await upstream.close()
 
@@ -559,7 +569,7 @@ def test_legacy_fallback_when_vertex_flag_disabled(monkeypatch) -> None:
 
     def legacy_handler(request: httpx.Request) -> httpx.Response:
         legacy_hits.append(request)
-        return httpx.Response(200, json=_generate_payload(text="legacy ok"))
+        return httpx.Response(200, json=_generate_payload(text="legacy ok", thoughts_token_count=5))
 
     def native_handler(request: httpx.Request) -> httpx.Response:
         native_hits.append(request)
@@ -576,6 +586,12 @@ def test_legacy_fallback_when_vertex_flag_disabled(monkeypatch) -> None:
 
     assert response.status_code == 200, response.text
     assert response.json()["choices"][0]["message"]["content"] == "legacy ok"
+    assert response.json()["usage"] == {
+        "prompt_tokens": 4,
+        "completion_tokens": 6,
+        "total_tokens": 10,
+        "completion_tokens_details": {"reasoning_tokens": 5},
+    }
     assert len(legacy_hits) == 1
     assert native_hits == []
 
@@ -600,7 +616,7 @@ def test_native_stream_with_tools_uses_buffered_generate_content_contract() -> N
                             "finishReason": "STOP",
                         }
                     ],
-                    "usageMetadata": {"promptTokenCount": 2, "candidatesTokenCount": 3, "totalTokenCount": 5},
+                    "usageMetadata": {"promptTokenCount": 2, "candidatesTokenCount": 3, "thoughtsTokenCount": 5, "totalTokenCount": 5},
                 },
             )
 
@@ -626,7 +642,12 @@ def test_native_stream_with_tools_uses_buffered_generate_content_contract() -> N
         assert len(events) == 1
         assert events[0]["finish_reason"] == "tool_calls"
         assert events[0]["delta_tool_calls"][0]["function"]["name"] == "wave2_stream_tool"
-        assert events[0]["usage"] == {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5}
+        assert events[0]["usage"] == {
+            "prompt_tokens": 2,
+            "completion_tokens": 3,
+            "total_tokens": 5,
+            "completion_tokens_details": {"reasoning_tokens": 5},
+        }
 
     asyncio.run(run())
 

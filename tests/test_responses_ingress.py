@@ -68,6 +68,31 @@ def test_openai_sdk_response_contract_required_fields_and_echoes() -> None:
     assert validated.usage.output_tokens_details.reasoning_tokens == 0
 
 
+def test_openai_result_to_responses_preserves_reasoning_token_detail() -> None:
+    resp = openai_result_to_responses(
+        {
+            "text": "hi",
+            "finish_reason": "stop",
+            "usage": {
+                "prompt_tokens": 4,
+                "completion_tokens": 6,
+                "total_tokens": 10,
+                "completion_tokens_details": {"reasoning_tokens": 5},
+            },
+        },
+        model="wave2:gemini",
+        response_id="resp_reasoning_usage",
+    )
+
+    assert resp["usage"] == {
+        "input_tokens": 4,
+        "output_tokens": 6,
+        "total_tokens": 10,
+        "input_tokens_details": {"cached_tokens": 0},
+        "output_tokens_details": {"reasoning_tokens": 5},
+    }
+
+
 def test_openai_sdk_responses_stream_contract_sequence_and_incomplete_terminal() -> None:
     from openai.types.responses import (
         ResponseCompletedEvent,

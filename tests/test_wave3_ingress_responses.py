@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 
+import google.auth
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 import openai_compatible_bridge.providers.vertex as vertex_mod
@@ -15,6 +17,7 @@ from openai_compatible_bridge.core.features import (
 )
 from openai_compatible_bridge.main import create_app
 from openai_compatible_bridge.providers.openai_compatible import OpenAICompatibleChatClient
+from openai_compatible_bridge.providers.vertex import VertexChatClient
 
 COLLABORATION_SPAWN_ALIAS = "nsf__collaboration__spawn_agent__wJ3C6ZbGE2_v"
 
@@ -35,6 +38,23 @@ class _RecordingAccounting(DisabledCostAccounting):
         self.records.append(usage)
 
 
+class _FakeAdcCredentials:
+    token = "wave3-adc-token"
+    expired = False
+    valid = True
+
+    def refresh(self, request) -> None:
+        return None
+
+
+def _make_vertex_client(handler) -> VertexChatClient:
+    client = VertexChatClient()
+    transport = httpx.MockTransport(handler)
+    client.http = httpx.AsyncClient(transport=transport)
+    client.litellm_transport = transport
+    return client
+
+
 def _register_openai_alias(monkeypatch) -> None:
     monkeypatch.setitem(
         vertex_mod.MODEL_REGISTRY,
@@ -49,6 +69,19 @@ def _register_openai_alias(monkeypatch) -> None:
     )
 
 
+def _register_vertex_alias(monkeypatch) -> None:
+    monkeypatch.setitem(
+        vertex_mod.MODEL_REGISTRY,
+        "wave3:gemini",
+        {
+            "api": "generateContent",
+            "kind": "chat",
+            "location": "us-central1",
+            "vertex_model": "gemini-2.5-flash",
+        },
+    )
+
+
 def _make_client(legacy_handler, litellm_handler) -> OpenAICompatibleChatClient:
     client = OpenAICompatibleChatClient()
     client.http = httpx.AsyncClient(transport=httpx.MockTransport(legacy_handler))
@@ -56,10 +89,10 @@ def _make_client(legacy_handler, litellm_handler) -> OpenAICompatibleChatClient:
     return client
 
 
-def _make_app(client, *, accounting=None):
+def _make_app(client, *, accounting=None, vertex_client=None):
     return create_app(
         embedding_client_factory=_FakeProvider,
-        chat_client_factory=_FakeProvider,
+        chat_client_factory=(lambda: vertex_client) if vertex_client is not None else _FakeProvider,
         rerank_client_factory=_FakeProvider,
         ollama_chat_client_factory=_FakeProvider,
         foundry_chat_client_factory=_FakeProvider,
@@ -141,6 +174,58 @@ def test_wave3_bridge_flags_default_off(monkeypatch) -> None:
     monkeypatch.delenv("LITELLM_BRIDGE_MESSAGES", raising=False)
     assert litellm_bridge_responses_enabled() is False
     assert litellm_bridge_messages_enabled() is False
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_responses_vertex_parallel_tool_calls_false_fails_before_provider(monkeypatch, stream: bool) -> None:
+    monkeypatch.setenv("LITELLM_BRIDGE_RESPONSES", "1")
+    monkeypatch.delenv("VERTEX_DISABLED", raising=False)
+    monkeypatch.delenv("VERTEX_CHAT_DISABLED", raising=False)
+    monkeypatch.setattr(vertex_mod, "VERTEX_PROJECT", None)
+    monkeypatch.setattr(google.auth, "default", lambda scopes=None: (_FakeAdcCredentials(), "wave3-adc-project"))
+    _register_vertex_alias(monkeypatch)
+    provider_requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        provider_requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {"content": {"parts": [{"text": "vertex ok"}], "role": "model"}, "finishReason": "STOP"}
+                ],
+                "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+            },
+        )
+
+    vertex_client = _make_vertex_client(handler)
+
+    with TestClient(_make_app(_FakeProvider(), vertex_client=vertex_client)) as test_client:
+        response = test_client.post(
+            "/v1/responses",
+            json={
+                "model": "wave3:gemini",
+                "input": "hello",
+                "stream": stream,
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "lookup",
+                        "description": "Look up a value.",
+                        "parameters": {"type": "object", "properties": {}},
+                    }
+                ],
+                "parallel_tool_calls": False,
+            },
+        )
+
+    assert response.status_code == 400, response.text
+    error = response.json()["error"]
+    assert error["type"] == "invalid_request_error"
+    assert error["code"] == "unsupported_parameter"
+    assert error["param"] == "parallel_tool_calls"
+    assert error["message"] == "parallel_tool_calls=false is not supported for Vertex tools."
+    assert provider_requests == []
 
 
 def test_responses_flag_off_uses_legacy_transport(monkeypatch) -> None:

@@ -3860,6 +3860,15 @@ async def create_responses(
             param="tools",
         )
 
+    if provider == "vertex" and params["parallel_tool_calls"] is False and params["tools"]:
+        return openai_error_response(
+            message="parallel_tool_calls=false is not supported for Vertex tools.",
+            status_code=400,
+            error_type="invalid_request_error",
+            code="unsupported_parameter",
+            param="parallel_tool_calls",
+        )
+
     if provider == "openai_compatible":
         provider = "openai_compat"
 
