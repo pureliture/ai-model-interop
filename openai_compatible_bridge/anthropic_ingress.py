@@ -584,7 +584,9 @@ def openai_result_to_anthropic(
             }
         )
     finish = result.get("finish_reason") or "stop"
-    if result.get("tool_calls"):
+    if finish == "content_filter":
+        stop_reason = "refusal"
+    elif result.get("tool_calls"):
         stop_reason = "tool_use"
     elif finish in ("stop", "tool_calls"):
         stop_reason = "end_turn" if finish == "stop" else "tool_use"
@@ -593,7 +595,7 @@ def openai_result_to_anthropic(
     else:
         stop_reason = "end_turn"
     usage = result.get("usage", {}) if isinstance(result.get("usage"), dict) else {}
-    return {
+    response = {
         "id": message_id,
         "type": "message",
         "role": "assistant",
@@ -606,10 +608,15 @@ def openai_result_to_anthropic(
             "output_tokens": int(usage.get("completion_tokens", 0) or 0),
         },
     }
+    if stop_reason == "refusal":
+        response["stop_details"] = {"type": "refusal"}
+    return response
 
 
 def sse_event(payload: dict[str, Any]) -> str:
-    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+    event_type = payload.get("type")
+    event_line = f"event: {event_type}\n" if isinstance(event_type, str) and event_type else ""
+    return f"{event_line}data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
 class AnthropicStreamState:
@@ -651,13 +658,20 @@ class AnthropicStreamState:
                     },
                 }
             ),
+        ]
+
+    def _ensure_text_block(self) -> list[str]:
+        if self.text_open:
+            return []
+        self.text_open = True
+        return [
             sse_event(
                 {
                     "type": "content_block_start",
                     "index": 0,
                     "content_block": {"type": "text", "text": ""},
                 }
-            ),
+            )
         ]
 
     def feed(self, event: dict[str, Any]) -> list[str]:
@@ -665,7 +679,7 @@ class AnthropicStreamState:
         self.saw_event = True
         delta_text = event.get("delta_text", "") or ""
         if delta_text:
-            self.text_open = True
+            out.extend(self._ensure_text_block())
             self.text_chars += len(delta_text)
             out.append(
                 sse_event(
@@ -703,12 +717,13 @@ class AnthropicStreamState:
         out: list[str] = []
         if not self.started:
             out.extend(self._ensure_start())
+        text_block_count = 1 if self.text_open else 0
         if self.text_open:
             out.append(sse_event({"type": "content_block_stop", "index": 0}))
             self.text_open = False
         for offset, key in enumerate(sorted(self.tool_buffers)):
             buf = self.tool_buffers[key]
-            block_index = offset + 1
+            block_index = offset + text_block_count
             try:
                 parsed = json.loads(buf["arguments"]) if buf["arguments"].strip() else {}
             except (TypeError, ValueError):
@@ -742,7 +757,9 @@ class AnthropicStreamState:
                 )
             )
             out.append(sse_event({"type": "content_block_stop", "index": block_index}))
-        if self.finish_reason == "tool_calls":
+        if self.finish_reason == "content_filter":
+            stop_reason = "refusal"
+        elif self.finish_reason == "tool_calls":
             stop_reason = "tool_use"
         elif self.finish_reason == "length":
             stop_reason = "max_tokens"
@@ -754,11 +771,14 @@ class AnthropicStreamState:
         else:
             input_tokens = prompt_tokens
             output_tokens = max(0, (len(completion_text) + 3) // 4) if completion_text else 0
+        delta: dict[str, Any] = {"stop_reason": stop_reason, "stop_sequence": None}
+        if stop_reason == "refusal":
+            delta["stop_details"] = {"type": "refusal"}
         out.append(
             sse_event(
                 {
                     "type": "message_delta",
-                    "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+                    "delta": delta,
                     "usage": {"input_tokens": input_tokens, "output_tokens": output_tokens},
                 }
             )

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 
+import google.auth
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 import openai_compatible_bridge.providers.vertex as vertex_mod
@@ -15,6 +17,7 @@ from openai_compatible_bridge.core.features import (
 )
 from openai_compatible_bridge.main import create_app
 from openai_compatible_bridge.providers.openai_compatible import OpenAICompatibleChatClient
+from openai_compatible_bridge.providers.vertex import VertexChatClient
 
 COLLABORATION_SPAWN_ALIAS = "nsf__collaboration__spawn_agent__wJ3C6ZbGE2_v"
 
@@ -35,6 +38,23 @@ class _RecordingAccounting(DisabledCostAccounting):
         self.records.append(usage)
 
 
+class _FakeAdcCredentials:
+    token = "wave3-adc-token"
+    expired = False
+    valid = True
+
+    def refresh(self, request) -> None:
+        return None
+
+
+def _make_vertex_client(handler) -> VertexChatClient:
+    client = VertexChatClient()
+    transport = httpx.MockTransport(handler)
+    client.http = httpx.AsyncClient(transport=transport)
+    client.litellm_transport = transport
+    return client
+
+
 def _register_openai_alias(monkeypatch) -> None:
     monkeypatch.setitem(
         vertex_mod.MODEL_REGISTRY,
@@ -49,6 +69,19 @@ def _register_openai_alias(monkeypatch) -> None:
     )
 
 
+def _register_vertex_alias(monkeypatch) -> None:
+    monkeypatch.setitem(
+        vertex_mod.MODEL_REGISTRY,
+        "wave3:gemini",
+        {
+            "api": "generateContent",
+            "kind": "chat",
+            "location": "us-central1",
+            "vertex_model": "gemini-2.5-flash",
+        },
+    )
+
+
 def _make_client(legacy_handler, litellm_handler) -> OpenAICompatibleChatClient:
     client = OpenAICompatibleChatClient()
     client.http = httpx.AsyncClient(transport=httpx.MockTransport(legacy_handler))
@@ -56,10 +89,10 @@ def _make_client(legacy_handler, litellm_handler) -> OpenAICompatibleChatClient:
     return client
 
 
-def _make_app(client, *, accounting=None):
+def _make_app(client, *, accounting=None, vertex_client=None):
     return create_app(
         embedding_client_factory=_FakeProvider,
-        chat_client_factory=_FakeProvider,
+        chat_client_factory=(lambda: vertex_client) if vertex_client is not None else _FakeProvider,
         rerank_client_factory=_FakeProvider,
         ollama_chat_client_factory=_FakeProvider,
         foundry_chat_client_factory=_FakeProvider,
@@ -96,6 +129,19 @@ def _sse_events(body: str) -> list[dict]:
     return events
 
 
+def _validate_responses_stream_contract(events: list[dict]) -> None:
+    from openai.types.responses import ResponseStreamEvent
+    from pydantic import TypeAdapter
+
+    adapter = TypeAdapter(ResponseStreamEvent)
+    sequence_numbers: list[int] = []
+    for event in events:
+        adapter.validate_python(event)
+        sequence_numbers.append(event["sequence_number"])
+    assert sequence_numbers == sorted(sequence_numbers)
+    assert len(sequence_numbers) == len(set(sequence_numbers))
+
+
 def _namespace_payload() -> dict:
     return {
         "model": "wave3:openai",
@@ -128,6 +174,108 @@ def test_wave3_bridge_flags_default_off(monkeypatch) -> None:
     monkeypatch.delenv("LITELLM_BRIDGE_MESSAGES", raising=False)
     assert litellm_bridge_responses_enabled() is False
     assert litellm_bridge_messages_enabled() is False
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_responses_vertex_parallel_tool_calls_false_fails_before_provider(monkeypatch, stream: bool) -> None:
+    monkeypatch.setenv("LITELLM_BRIDGE_RESPONSES", "1")
+    monkeypatch.delenv("VERTEX_DISABLED", raising=False)
+    monkeypatch.delenv("VERTEX_CHAT_DISABLED", raising=False)
+    monkeypatch.setattr(vertex_mod, "VERTEX_PROJECT", None)
+    monkeypatch.setattr(google.auth, "default", lambda scopes=None: (_FakeAdcCredentials(), "wave3-adc-project"))
+    _register_vertex_alias(monkeypatch)
+    provider_requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        provider_requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {"content": {"parts": [{"text": "vertex ok"}], "role": "model"}, "finishReason": "STOP"}
+                ],
+                "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+            },
+        )
+
+    vertex_client = _make_vertex_client(handler)
+
+    with TestClient(_make_app(_FakeProvider(), vertex_client=vertex_client)) as test_client:
+        response = test_client.post(
+            "/v1/responses",
+            json={
+                "model": "wave3:gemini",
+                "input": "hello",
+                "stream": stream,
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "lookup",
+                        "description": "Look up a value.",
+                        "parameters": {"type": "object", "properties": {}},
+                    }
+                ],
+                "parallel_tool_calls": False,
+            },
+        )
+
+    assert response.status_code == 400, response.text
+    error = response.json()["error"]
+    assert error["type"] == "invalid_request_error"
+    assert error["code"] == "unsupported_parameter"
+    assert error["param"] == "parallel_tool_calls"
+    assert error["message"] == "parallel_tool_calls=false is not supported for Vertex tools."
+    assert provider_requests == []
+
+
+def test_responses_vertex_tool_choice_none_allows_parallel_tool_calls_false(monkeypatch) -> None:
+    monkeypatch.setenv("LITELLM_BRIDGE_RESPONSES", "1")
+    monkeypatch.delenv("VERTEX_DISABLED", raising=False)
+    monkeypatch.delenv("VERTEX_CHAT_DISABLED", raising=False)
+    monkeypatch.setattr(vertex_mod, "VERTEX_PROJECT", None)
+    monkeypatch.setattr(google.auth, "default", lambda scopes=None: (_FakeAdcCredentials(), "wave3-adc-project"))
+    _register_vertex_alias(monkeypatch)
+    provider_requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        provider_requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {"content": {"parts": [{"text": "vertex ok"}], "role": "model"}, "finishReason": "STOP"}
+                ],
+                "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+            },
+        )
+
+    vertex_client = _make_vertex_client(handler)
+
+    with TestClient(_make_app(_FakeProvider(), vertex_client=vertex_client)) as test_client:
+        response = test_client.post(
+            "/v1/responses",
+            json={
+                "model": "wave3:gemini",
+                "input": "hello",
+                "stream": False,
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "lookup",
+                        "description": "Look up a value.",
+                        "parameters": {"type": "object", "properties": {}},
+                    }
+                ],
+                "tool_choice": "none",
+                "parallel_tool_calls": False,
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["parallel_tool_calls"] is False
+    assert len(provider_requests) == 1
+    wire_body = json.loads(provider_requests[0].content)
+    assert wire_body["toolConfig"] == {"functionCallingConfig": {"mode": "NONE"}}
 
 
 def test_responses_flag_off_uses_legacy_transport(monkeypatch) -> None:
@@ -180,7 +328,13 @@ def test_responses_nonstream_wire_response_usage_and_auth(monkeypatch) -> None:
     assert payload["output"][0]["content"] == [
         {"type": "output_text", "text": "bridge ok", "annotations": []}
     ]
-    assert payload["usage"] == {"input_tokens": 4, "output_tokens": 6, "total_tokens": 10}
+    assert payload["usage"] == {
+        "input_tokens": 4,
+        "output_tokens": 6,
+        "total_tokens": 10,
+        "input_tokens_details": {"cached_tokens": 0},
+        "output_tokens_details": {"reasoning_tokens": 0},
+    }
     assert wire == [{"model": "glm-5.3", "messages": [{"role": "user", "content": "hello"}]}]
     assert hits == {"legacy": 0, "litellm": 1}
     assert accounting.records[-1] == NormalizedUsage(prompt_tokens=4, completion_tokens=6, total_tokens=10)
@@ -215,6 +369,7 @@ def test_responses_streaming_events_usage_and_public_model(monkeypatch) -> None:
 
     assert response.status_code == 200
     events = _sse_events(body)
+    _validate_responses_stream_contract(events)
     assert [event["type"] for event in events] == [
         "response.created",
         "response.in_progress",
@@ -233,6 +388,37 @@ def test_responses_streaming_events_usage_and_public_model(monkeypatch) -> None:
     assert events[-1]["response"]["model"] == "wave3:openai"
     assert events[-1]["response"]["usage"]["input_tokens"] == 3
     assert events[-1]["response"]["usage"]["output_tokens"] == 5
+
+
+def test_responses_streaming_length_terminal_is_incomplete_sdk_contract(monkeypatch) -> None:
+    monkeypatch.setenv("LITELLM_BRIDGE_RESPONSES", "1")
+    _register_openai_alias(monkeypatch)
+    usage = {"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8}
+    upstream = (
+        _sse_chunk(delta={"role": "assistant", "content": "truncated"})
+        + _sse_chunk(delta={}, finish_reason="length", usage=usage)
+        + b"data: [DONE]\n\n"
+    )
+
+    def legacy_handler(request):
+        raise AssertionError("legacy transport must not be used")
+
+    def litellm_handler(request):
+        return httpx.Response(200, content=upstream, headers={"content-type": "text/event-stream"})
+
+    client = _make_client(legacy_handler, litellm_handler)
+    with TestClient(_make_app(client)) as test_client:
+        with test_client.stream(
+            "POST", "/v1/responses", json={"model": "wave3:openai", "input": "hello", "stream": True}
+        ) as response:
+            body = "".join(response.iter_text())
+
+    assert response.status_code == 200
+    events = _sse_events(body)
+    _validate_responses_stream_contract(events)
+    assert events[-1]["type"] == "response.incomplete"
+    assert events[-1]["response"]["status"] == "incomplete"
+    assert events[-1]["response"]["incomplete_details"] == {"reason": "max_output_tokens"}
 
 
 def test_responses_namespace_tool_wire_restore_and_conversation_replay(monkeypatch) -> None:
@@ -285,7 +471,9 @@ def test_responses_namespace_tool_wire_restore_and_conversation_replay(monkeypat
         assert tool_item["namespace"] == "collaboration"
         assert tool_item["name"] == "spawn_agent"
         assert json.loads(tool_item["arguments"]) == {"task": "x"}
-        assert "tools" not in first_payload
+        assert first_payload["parallel_tool_calls"] is True
+        assert first_payload["tool_choice"] == _namespace_payload()["tool_choice"]
+        assert first_payload["tools"] == _namespace_payload()["tools"]
 
         second = test_client.post(
             "/v1/responses",

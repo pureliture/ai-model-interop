@@ -36,6 +36,108 @@ def _parse_sse_frames(chunks: list[str]) -> list[tuple[str, dict]]:
     return frames
 
 
+def test_openai_sdk_response_contract_required_fields_and_echoes() -> None:
+    from openai.types.responses import Response
+
+    tools = [{
+        "type": "function",
+        "name": "lookup",
+        "description": "Look up a value.",
+        "parameters": {"type": "object", "properties": {}},
+    }]
+    resp = openai_result_to_responses(
+        {
+            "text": "hi",
+            "finish_reason": "stop",
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        },
+        model="m",
+        response_id="resp_contract",
+        parallel_tool_calls=False,
+        tool_choice={"type": "function", "name": "lookup"},
+        tools=tools,
+    )
+
+    validated = Response.model_validate(resp)
+    assert validated.parallel_tool_calls is False
+    assert validated.tool_choice.type == "function"
+    assert validated.tool_choice.name == "lookup"
+    assert len(validated.tools) == 1
+    assert validated.tools[0].name == "lookup"
+    assert validated.usage.input_tokens_details.cached_tokens == 0
+    assert validated.usage.output_tokens_details.reasoning_tokens == 0
+
+
+def test_openai_result_to_responses_preserves_reasoning_token_detail() -> None:
+    resp = openai_result_to_responses(
+        {
+            "text": "hi",
+            "finish_reason": "stop",
+            "usage": {
+                "prompt_tokens": 4,
+                "completion_tokens": 6,
+                "total_tokens": 10,
+                "completion_tokens_details": {"reasoning_tokens": 5},
+            },
+        },
+        model="wave2:gemini",
+        response_id="resp_reasoning_usage",
+    )
+
+    assert resp["usage"] == {
+        "input_tokens": 4,
+        "output_tokens": 6,
+        "total_tokens": 10,
+        "input_tokens_details": {"cached_tokens": 0},
+        "output_tokens_details": {"reasoning_tokens": 5},
+    }
+
+
+def test_openai_sdk_responses_stream_contract_sequence_and_incomplete_terminal() -> None:
+    from openai.types.responses import (
+        ResponseCompletedEvent,
+        ResponseContentPartAddedEvent,
+        ResponseContentPartDoneEvent,
+        ResponseCreatedEvent,
+        ResponseIncompleteEvent,
+        ResponseInProgressEvent,
+        ResponseOutputItemAddedEvent,
+        ResponseOutputItemDoneEvent,
+        ResponseTextDeltaEvent,
+        ResponseTextDoneEvent,
+    )
+
+    event_models = {
+        "response.created": ResponseCreatedEvent,
+        "response.in_progress": ResponseInProgressEvent,
+        "response.output_item.added": ResponseOutputItemAddedEvent,
+        "response.content_part.added": ResponseContentPartAddedEvent,
+        "response.output_text.delta": ResponseTextDeltaEvent,
+        "response.output_text.done": ResponseTextDoneEvent,
+        "response.content_part.done": ResponseContentPartDoneEvent,
+        "response.output_item.done": ResponseOutputItemDoneEvent,
+        "response.completed": ResponseCompletedEvent,
+        "response.incomplete": ResponseIncompleteEvent,
+    }
+    state = ResponsesStreamState(response_id="resp_stream_contract", model="m")
+    chunks = state.on_event({
+        "delta_text": "hi",
+        "finish_reason": "length",
+        "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
+    }) + state.finalize()
+    frames = _parse_sse_frames(chunks)
+
+    sequences = []
+    for event_name, payload in frames:
+        assert event_name == payload["type"]
+        event_models[event_name].model_validate(payload)
+        sequences.append(payload["sequence_number"])
+    assert all(later > earlier for earlier, later in zip(sequences, sequences[1:]))
+    assert frames[-1][0] == "response.incomplete"
+    assert frames[-1][1]["response"]["status"] == "incomplete"
+    assert frames[-1][1]["response"]["incomplete_details"] == {"reason": "max_output_tokens"}
+
+
 def test_parse_responses_instructions_developer_and_history_items() -> None:
     params = parse_responses_chat_params(
         {
@@ -417,7 +519,13 @@ def test_responses_stream_state_text_function_and_custom_tool_events() -> None:
 
     completed_payload = frames[-1][1]["response"]
     assert completed_payload["status"] == "completed"
-    assert completed_payload["usage"] == {"input_tokens": 10, "output_tokens": 15, "total_tokens": 25}
+    assert completed_payload["usage"] == {
+        "input_tokens": 10,
+        "output_tokens": 15,
+        "total_tokens": 25,
+        "input_tokens_details": {"cached_tokens": 0},
+        "output_tokens_details": {"reasoning_tokens": 0},
+    }
     assert len(completed_payload["output"]) == 3
     assert completed_payload["output"][0]["type"] == "message"
     assert completed_payload["output"][0]["content"][0]["text"] == "Hello world!"

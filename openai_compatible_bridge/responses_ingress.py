@@ -7,6 +7,7 @@ the bridge's internal OpenAI-shape chat pipeline.
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import time
@@ -47,8 +48,15 @@ def new_response_id() -> str:
     return f"resp_{uuid.uuid4().hex[:24]}"
 
 
-def responses_sse_event(event_type: str, payload: dict[str, Any]) -> str:
+def responses_sse_event(
+    event_type: str,
+    payload: dict[str, Any],
+    *,
+    sequence_number: int | None = None,
+) -> str:
     body = {"type": event_type, **payload}
+    if sequence_number is not None:
+        body["sequence_number"] = sequence_number
     return f"event: {event_type}\ndata: {json.dumps(body, ensure_ascii=False)}\n\n"
 
 
@@ -513,6 +521,45 @@ def responses_tools_to_openai(tools: Any) -> tuple[list[dict[str, Any]] | None, 
     return [dict(tool) for tool in binding_set.upstream_tools], set(binding_set.custom_exposed_names)
 
 
+def responses_tools_public_shape(tools: Any) -> list[dict[str, Any]]:
+    if not isinstance(tools, list):
+        return []
+    public_tools: list[dict[str, Any]] = []
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        entry = copy.deepcopy(tool)
+        nested = entry.get("function")
+        if entry.get("type") == "function" and isinstance(nested, dict):
+            flattened = {"type": "function", **copy.deepcopy(nested)}
+            for key, value in entry.items():
+                if key not in {"type", "function"}:
+                    flattened[key] = value
+            entry = flattened
+        public_tools.append(entry)
+    return public_tools
+
+
+def responses_tool_choice_public_shape(tool_choice: Any) -> Any:
+    if tool_choice is None:
+        return "auto"
+    if isinstance(tool_choice, str):
+        return tool_choice
+    if not isinstance(tool_choice, dict):
+        return tool_choice
+    public_choice = copy.deepcopy(tool_choice)
+    choice_type = public_choice.get("type")
+    if choice_type in {"auto", "none", "required"} and set(public_choice) == {"type"}:
+        return choice_type
+    nested = public_choice.get("function")
+    if choice_type in {"function", "custom", "tool"} and isinstance(nested, dict) and "name" not in public_choice:
+        name = nested.get("name")
+        if isinstance(name, str) and name:
+            public_choice.pop("function", None)
+            public_choice["name"] = name
+    return public_choice
+
+
 def responses_tool_choice_to_openai(
     tool_choice: Any,
     *,
@@ -809,6 +856,8 @@ def parse_responses_chat_params(
         "tools": openai_tools,
         "tool_choice": tool_choice,
         "parallel_tool_calls": parallel_tool_calls,
+        "responses_tools": responses_tools_public_shape(payload.get("tools")),
+        "responses_tool_choice": responses_tool_choice_public_shape(payload.get("tool_choice")),
         "response_format": response_format,
         "custom_tool_names": custom_tool_names,
         "previous_response_id": previous_response_id,
@@ -878,13 +927,11 @@ def _responses_usage_object(usage_raw: Any) -> dict[str, Any]:
     input_details = _clean_detail_map(usage.get("input_tokens_details"))
     if not input_details:
         input_details = _clean_detail_map(usage.get("prompt_tokens_details"))
-    if input_details:
-        usage_obj["input_tokens_details"] = input_details
+    usage_obj["input_tokens_details"] = {"cached_tokens": 0, **input_details}
     output_details = _clean_detail_map(usage.get("output_tokens_details"))
     if not output_details:
         output_details = _clean_detail_map(usage.get("completion_tokens_details"))
-    if output_details:
-        usage_obj["output_tokens_details"] = output_details
+    usage_obj["output_tokens_details"] = {"reasoning_tokens": 0, **output_details}
     return usage_obj
 
 
@@ -903,6 +950,9 @@ def openai_result_to_responses(
     response_id: str | None = None,
     custom_tool_names: set[str] | None = None,
     tool_bindings: ToolBindingSet | None = None,
+    parallel_tool_calls: bool = True,
+    tool_choice: Any = "auto",
+    tools: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Convert internal {text, tool_calls, finish_reason, usage} into an OpenAI Responses object."""
     rid = response_id or new_response_id()
@@ -981,6 +1031,9 @@ def openai_result_to_responses(
         "model": model,
         "output": output_items,
         "output_text": str(text or ""),
+        "parallel_tool_calls": parallel_tool_calls,
+        "tool_choice": copy.deepcopy(tool_choice),
+        "tools": copy.deepcopy(tools or []),
         "usage": usage_obj,
     }
     if incomplete_details is not None:
@@ -998,11 +1051,18 @@ class ResponsesStreamState:
         model: str,
         custom_tool_names: set[str] | None = None,
         tool_bindings: ToolBindingSet | None = None,
+        parallel_tool_calls: bool = True,
+        tool_choice: Any = "auto",
+        tools: list[dict[str, Any]] | None = None,
     ) -> None:
         self.response_id = response_id
         self.model = model
         self.custom_tool_names = set(custom_tool_names or ())
         self.tool_bindings = tool_bindings
+        self.parallel_tool_calls = parallel_tool_calls
+        self.tool_choice = copy.deepcopy(tool_choice)
+        self.tools = copy.deepcopy(tools or [])
+        self.sequence_number = 0
         self.created_at = int(time.time())
         self.started = False
         self.msg_item_id = f"msg_{uuid.uuid4().hex[:24]}"
@@ -1013,6 +1073,18 @@ class ResponsesStreamState:
         self.finish_reason: str | None = None
         self.usage: dict[str, Any] | None = None
         self.completed_items: list[dict[str, Any]] = []
+
+    def next_sequence_number(self) -> int:
+        sequence = self.sequence_number
+        self.sequence_number += 1
+        return sequence
+
+    def _sse_event(self, event_type: str, payload: dict[str, Any]) -> str:
+        return responses_sse_event(
+            event_type,
+            payload,
+            sequence_number=self.next_sequence_number(),
+        )
 
     def _base_response(
         self,
@@ -1029,6 +1101,9 @@ class ResponsesStreamState:
             "status": status,
             "model": self.model,
             "output": output,
+            "parallel_tool_calls": self.parallel_tool_calls,
+            "tool_choice": copy.deepcopy(self.tool_choice),
+            "tools": copy.deepcopy(self.tools),
         }
         if usage is not None:
             obj["usage"] = usage
@@ -1041,11 +1116,11 @@ class ResponsesStreamState:
             return []
         self.started = True
         return [
-            responses_sse_event(
+            self._sse_event(
                 "response.created",
                 {"response": self._base_response(status="in_progress", output=[])},
             ),
-            responses_sse_event(
+            self._sse_event(
                 "response.in_progress",
                 {"response": self._base_response(status="in_progress", output=[])},
             ),
@@ -1065,11 +1140,11 @@ class ResponsesStreamState:
         }
         part = {"type": "output_text", "text": "", "annotations": []}
         return [
-            responses_sse_event(
+            self._sse_event(
                 "response.output_item.added",
                 {"output_index": self.msg_output_index, "item": msg_item},
             ),
-            responses_sse_event(
+            self._sse_event(
                 "response.content_part.added",
                 {
                     "item_id": self.msg_item_id,
@@ -1095,16 +1170,17 @@ class ResponsesStreamState:
         }
         self.completed_items.append(done_item)
         return [
-            responses_sse_event(
+            self._sse_event(
                 "response.output_text.done",
                 {
                     "item_id": self.msg_item_id,
                     "output_index": self.msg_output_index,
                     "content_index": 0,
                     "text": full_text,
+                    "logprobs": [],
                 },
             ),
-            responses_sse_event(
+            self._sse_event(
                 "response.content_part.done",
                 {
                     "item_id": self.msg_item_id,
@@ -1113,7 +1189,7 @@ class ResponsesStreamState:
                     "part": done_part,
                 },
             ),
-            responses_sse_event(
+            self._sse_event(
                 "response.output_item.done",
                 {"output_index": self.msg_output_index, "item": done_item},
             ),
@@ -1148,13 +1224,13 @@ class ResponsesStreamState:
                 done_item["encrypted_content"] = encrypted
             self.completed_items.append(done_item)
             out.append(
-                responses_sse_event(
+                self._sse_event(
                     "response.output_item.added",
                     {"output_index": output_index, "item": added_item},
                 )
             )
             out.append(
-                responses_sse_event(
+                self._sse_event(
                     "response.output_item.done",
                     {"output_index": output_index, "item": done_item},
                 )
@@ -1174,13 +1250,14 @@ class ResponsesStreamState:
             out.extend(self._ensure_message_open())
             self.text_parts.append(delta_text)
             out.append(
-                responses_sse_event(
+                self._sse_event(
                     "response.output_text.delta",
                     {
                         "item_id": self.msg_item_id,
                         "output_index": self.msg_output_index,
                         "content_index": 0,
                         "delta": delta_text,
+                        "logprobs": [],
                     },
                 )
             )
@@ -1265,14 +1342,14 @@ class ResponsesStreamState:
                     done_item["namespace"] = restored.namespace
                 self.completed_items.append(done_item)
                 out.append(
-                    responses_sse_event(
+                    self._sse_event(
                         "response.output_item.added",
                         {"output_index": output_index, "item": added_item},
                     )
                 )
                 if custom_input:
                     out.append(
-                        responses_sse_event(
+                        self._sse_event(
                             "response.custom_tool_call_input.delta",
                             {
                                 "item_id": item_id,
@@ -1282,7 +1359,7 @@ class ResponsesStreamState:
                         )
                     )
                 out.append(
-                    responses_sse_event(
+                    self._sse_event(
                         "response.custom_tool_call_input.done",
                         {
                             "item_id": item_id,
@@ -1292,7 +1369,7 @@ class ResponsesStreamState:
                     )
                 )
                 out.append(
-                    responses_sse_event(
+                    self._sse_event(
                         "response.output_item.done",
                         {"output_index": output_index, "item": done_item},
                     )
@@ -1321,14 +1398,14 @@ class ResponsesStreamState:
                     done_item["namespace"] = restored.namespace
                 self.completed_items.append(done_item)
                 out.append(
-                    responses_sse_event(
+                    self._sse_event(
                         "response.output_item.added",
                         {"output_index": output_index, "item": added_item},
                     )
                 )
                 if args_str:
                     out.append(
-                        responses_sse_event(
+                        self._sse_event(
                             "response.function_call_arguments.delta",
                             {
                                 "item_id": item_id,
@@ -1338,7 +1415,7 @@ class ResponsesStreamState:
                         )
                     )
                 out.append(
-                    responses_sse_event(
+                    self._sse_event(
                         "response.function_call_arguments.done",
                         {
                             "item_id": item_id,
@@ -1348,7 +1425,7 @@ class ResponsesStreamState:
                     )
                 )
                 out.append(
-                    responses_sse_event(
+                    self._sse_event(
                         "response.output_item.done",
                         {"output_index": output_index, "item": done_item},
                     )
@@ -1360,15 +1437,16 @@ class ResponsesStreamState:
             input_tokens = prompt_tokens
             text_for_est = completion_text or "".join(self.text_parts)
             output_tokens = max(0, (len(text_for_est) + 3) // 4) if text_for_est else 0
-            usage_obj = {
+            usage_obj = _responses_usage_object({
                 "input_tokens": input_tokens,
                 "output_tokens": output_tokens,
                 "total_tokens": input_tokens + output_tokens,
-            }
+            })
         status, incomplete_details = _responses_status(self.finish_reason if isinstance(self.finish_reason, str) else "stop")
+        terminal_event_type = "response.completed" if status == "completed" else "response.incomplete"
         out.append(
-            responses_sse_event(
-                "response.completed",
+            self._sse_event(
+                terminal_event_type,
                 {
                     "response": self._base_response(
                         status=status,

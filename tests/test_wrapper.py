@@ -171,6 +171,14 @@ def test_allowed_models_contains_defaults():
     assert "gemini-embedding-2" in models
 
 
+def test_vertex_reload_preserves_api_error_identity():
+    """vertex 모듈 reload 후에도 VertexAPIError catch identity가 유지되어야 한다."""
+    before = vertex.VertexAPIError
+    import importlib
+    importlib.reload(vertex)
+    assert vertex.VertexAPIError is before
+
+
 def test_model_registry_json_env_adds_model(monkeypatch):
     """MODEL_REGISTRY_JSON 환경변수로 새 모델을 추가할 수 있어야 한다."""
     custom = json.dumps({"custom-model-v1": {"api": "predict", "max_instances": 3}})
@@ -1225,6 +1233,96 @@ async def test_chat_multiple_messages_preserve_order(chat_client):
 
 
 @pytest.mark.anyio
+async def test_chat_parallel_tool_responses_grouped_in_original_call_order(chat_client):
+    """parallel tool 응답은 하나의 user content에 원래 functionCall 순서로 묶여야 한다."""
+    client, mock_http = chat_client
+    messages = [
+        {"role": "user", "content": "run three tools"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_a", "type": "function", "function": {"name": "lookup_a", "arguments": "{}"}},
+                {"id": "call_b", "type": "function", "function": {"name": "lookup_b", "arguments": "{}"}},
+                {"id": "call_c", "type": "function", "function": {"name": "lookup_c", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_c", "content": "{\"result\": \"C\"}"},
+        {"role": "tool", "tool_call_id": "call_b", "content": "{\"result\": \"B\"}"},
+        {"role": "tool", "tool_call_id": "call_a", "content": "{\"result\": \"A\"}"},
+    ]
+
+    await client.generate(model="gemini-2.5-flash", messages=messages)
+
+    contents = mock_http.last_request["json"]["contents"]
+    assert len(contents) == 3
+    assert contents[1]["role"] == "model"
+    assert contents[2]["role"] == "user"
+    responses = [part["functionResponse"] for part in contents[2]["parts"]]
+    assert [item["name"] for item in responses] == ["lookup_a", "lookup_b", "lookup_c"]
+    assert [item["response"]["result"] for item in responses] == ["A", "B", "C"]
+
+
+def test_google_transform_tool_response_order_is_scoped_per_model_turn():
+    from openai_compatible_bridge.core.transforms import _google_contents_and_system
+
+    contents, _system = _google_contents_and_system([
+        {"role": "user", "content": "two rounds"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_a", "type": "function", "function": {"name": "lookup_a", "arguments": "{}"}},
+                {"id": "call_b", "type": "function", "function": {"name": "lookup_b", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_b", "content": "{\"result\": \"B\"}"},
+        {"role": "tool", "tool_call_id": "call_a", "content": "{\"result\": \"A\"}"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_c", "type": "function", "function": {"name": "lookup_c", "arguments": "{}"}},
+                {"id": "call_d", "type": "function", "function": {"name": "lookup_d", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_d", "content": "{\"result\": \"D\"}"},
+        {"role": "tool", "tool_call_id": "call_c", "content": "{\"result\": \"C\"}"},
+    ])
+
+    response_groups = [
+        [part["functionResponse"]["response"]["result"] for part in content["parts"]]
+        for content in contents
+        if content["role"] == "user" and all("functionResponse" in part for part in content["parts"])
+    ]
+    assert response_groups == [["A", "B"], ["C", "D"]]
+
+
+def test_google_transform_parallel_tool_responses_preserve_original_call_order():
+    from openai_compatible_bridge.core.transforms import _google_contents_and_system
+
+    contents, _system = _google_contents_and_system([
+        {"role": "user", "content": "run duplicate tools"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_first", "type": "function", "function": {"name": "lookup", "arguments": "{\"q\":\"first\"}"}},
+                {"id": "call_second", "type": "function", "function": {"name": "lookup", "arguments": "{\"q\":\"second\"}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_second", "content": "{\"result\": \"second\"}"},
+        {"role": "tool", "tool_call_id": "call_first", "content": "{\"result\": \"first\"}"},
+    ])
+
+    assert len(contents) == 3
+    assert contents[2]["role"] == "user"
+    responses = [part["functionResponse"] for part in contents[2]["parts"]]
+    assert len(responses) == 2
+    assert [item["response"]["result"] for item in responses] == ["first", "second"]
+
+
+@pytest.mark.anyio
 async def test_chat_multiple_system_messages_concatenated(chat_client):
     """여러 system 메시지는 하나의 systemInstruction으로 합쳐져야 한다."""
     client, mock_http = chat_client
@@ -1596,6 +1694,37 @@ async def test_chat_candidate_without_parts_returns_empty_text(monkeypatch):
         messages=[{"role": "user", "content": "Hi"}],
     )
     assert result["text"] == ""
+
+
+@pytest.mark.anyio
+async def test_chat_prompt_feedback_block_maps_to_content_filter(monkeypatch):
+    class FakeTokenProvider:
+        def __init__(self):
+            self.project_id = "test-project"
+        async def get_token(self):
+            return "fake-token"
+
+    class MockHttp:
+        async def post(self, url, *, headers=None, json=None):
+            return type("R", (), {
+                "status_code": 200,
+                "json": lambda self: {
+                    "promptFeedback": {"blockReason": "PROHIBITED_CONTENT"},
+                    "usageMetadata": {"promptTokenCount": 3, "totalTokenCount": 3},
+                },
+                "text": "{}",
+            })()
+        async def aclose(self): pass
+
+    client = vertex.VertexChatClient(token_provider=FakeTokenProvider())
+    client.http = MockHttp()
+    result = await client.generate(
+        model="gemini-2.5-flash",
+        messages=[{"role": "user", "content": "Hi"}],
+    )
+    assert result["finish_reason"] == "content_filter"
+    assert result["text"] == ""
+    assert result["usage"] == {"prompt_tokens": 3, "completion_tokens": 0, "total_tokens": 3}
 
 
 # ===========================================================================
@@ -2331,6 +2460,46 @@ async def test_stream_chat_skips_broken_json_line_midstream():
     full = "".join(ev["delta_text"] for ev in events)
     assert full == "AB"
     assert events[-1]["finish_reason"] == "stop"
+
+
+@pytest.mark.anyio
+async def test_stream_chat_midstream_error_chunk_raises_upstream_error():
+    sse_lines = [
+        'data: {"candidates":[{"content":{"parts":[{"text":"A"}]}}]}',
+        '',
+        'data: {"error":{"code":429,"message":"quota exhausted","status":"RESOURCE_EXHAUSTED"}}',
+        '',
+    ]
+    client = _make_stream_chat_client(sse_lines)
+    with pytest.raises(vertex.VertexAPIError) as excinfo:
+        async for _event in client.stream_chat(
+            model="gemini-2.5-flash",
+            messages=[{"role": "user", "content": "Hi"}],
+        ):
+            pass
+    assert excinfo.value.status_code == 429
+    assert excinfo.value.code == "RESOURCE_EXHAUSTED"
+    assert "quota exhausted" in excinfo.value.message
+
+
+@pytest.mark.anyio
+async def test_stream_chat_prompt_feedback_block_maps_to_content_filter():
+    sse_lines = [
+        'data: {"promptFeedback":{"blockReason":"SAFETY"},"usageMetadata":{"promptTokenCount":3,"totalTokenCount":3}}',
+        '',
+    ]
+    client = _make_stream_chat_client(sse_lines)
+    events = []
+    async for event in client.stream_chat(
+        model="gemini-2.5-flash",
+        messages=[{"role": "user", "content": "Hi"}],
+    ):
+        events.append(event)
+    assert events == [{
+        "delta_text": "",
+        "finish_reason": "content_filter",
+        "usage": {"prompt_tokens": 3, "completion_tokens": 0, "total_tokens": 3},
+    }]
 
 
 # ===========================================================================

@@ -313,10 +313,23 @@ class OllamaStreamPostprocessor:
         self._normalized_content_chars = 0
         self._thinking_chars = 0
         self._buffered_schema_content: list[str] = []
+        self._saw_terminal = False
 
     def feed(self, data: dict[str, Any]) -> dict[str, Any] | None:
         if not isinstance(data, dict):
             return None
+        error = data.get("error")
+        if error:
+            raise VertexAPIError(
+                502,
+                f"Ollama stream failed: {error}",
+                code="upstream_stream_error",
+                raw=data,
+                stage="provider_stream",
+            )
+        done = data.get("done") is True
+        if done:
+            self._saw_terminal = True
         message = data.get("message", {})
         delta_text = message.get("content", "") if isinstance(message, dict) else ""
         delta_text = delta_text if isinstance(delta_text, str) else ""
@@ -324,9 +337,9 @@ class OllamaStreamPostprocessor:
         delta_thinking = delta_thinking if isinstance(delta_thinking, str) else ""
         self._raw_content_chars += len(delta_text)
         self._thinking_chars += len(delta_thinking)
-        finish_reason = data.get("done_reason") if data.get("done") else None
+        finish_reason = data.get("done_reason") if done else None
         usage = None
-        if data.get("done"):
+        if done:
             delta_text = self._think_stripper.feed(delta_text) + self._think_stripper.finish()
             prompt_tokens = int(data.get("prompt_eval_count", 0) or 0)
             completion_tokens = int(data.get("eval_count", 0) or 0)
@@ -366,6 +379,15 @@ class OllamaStreamPostprocessor:
         except (TypeError, ValueError):
             return None
         return self.feed(data)
+
+    def ensure_complete(self) -> None:
+        if not self._saw_terminal:
+            raise VertexAPIError(
+                502,
+                "Ollama stream ended before terminal done:true chunk",
+                code="incomplete_upstream_stream",
+                stage="provider_eof",
+            )
 
 
 class OllamaChatClient:
@@ -511,5 +533,6 @@ class OllamaChatClient:
                 event = postprocessor.feed_line(line)
                 if event is not None:
                     yield event
+            postprocessor.ensure_complete()
         finally:
             await stream_ctx.__aexit__(None, None, None)
