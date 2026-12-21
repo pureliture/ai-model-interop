@@ -228,6 +228,56 @@ def test_responses_vertex_parallel_tool_calls_false_fails_before_provider(monkey
     assert provider_requests == []
 
 
+def test_responses_vertex_tool_choice_none_allows_parallel_tool_calls_false(monkeypatch) -> None:
+    monkeypatch.setenv("LITELLM_BRIDGE_RESPONSES", "1")
+    monkeypatch.delenv("VERTEX_DISABLED", raising=False)
+    monkeypatch.delenv("VERTEX_CHAT_DISABLED", raising=False)
+    monkeypatch.setattr(vertex_mod, "VERTEX_PROJECT", None)
+    monkeypatch.setattr(google.auth, "default", lambda scopes=None: (_FakeAdcCredentials(), "wave3-adc-project"))
+    _register_vertex_alias(monkeypatch)
+    provider_requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        provider_requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {"content": {"parts": [{"text": "vertex ok"}], "role": "model"}, "finishReason": "STOP"}
+                ],
+                "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+            },
+        )
+
+    vertex_client = _make_vertex_client(handler)
+
+    with TestClient(_make_app(_FakeProvider(), vertex_client=vertex_client)) as test_client:
+        response = test_client.post(
+            "/v1/responses",
+            json={
+                "model": "wave3:gemini",
+                "input": "hello",
+                "stream": False,
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "lookup",
+                        "description": "Look up a value.",
+                        "parameters": {"type": "object", "properties": {}},
+                    }
+                ],
+                "tool_choice": "none",
+                "parallel_tool_calls": False,
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["parallel_tool_calls"] is False
+    assert len(provider_requests) == 1
+    wire_body = json.loads(provider_requests[0].content)
+    assert wire_body["toolConfig"] == {"functionCallingConfig": {"mode": "NONE"}}
+
+
 def test_responses_flag_off_uses_legacy_transport(monkeypatch) -> None:
     monkeypatch.delenv("LITELLM_BRIDGE_RESPONSES", raising=False)
     _register_openai_alias(monkeypatch)
