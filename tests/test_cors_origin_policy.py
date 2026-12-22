@@ -103,3 +103,24 @@ def test_wrapper_credential_validation_uses_configured_keys_and_preserves_empty_
 
     monkeypatch.setattr(bridge_main, "BRIDGE_CONSUMER_KEYS", {})
     assert bridge_main._wrapper_credential_valid(None) is True
+
+
+def test_consumer_key_attribution_compares_every_configured_key(monkeypatch):
+    monkeypatch.setattr(
+        bridge_main,
+        "BRIDGE_CONSUMER_KEYS",
+        {"first-consumer-key": "first-consumer", "second-consumer-key": "second-consumer"},
+    )
+    real_compare_digest = bridge_main.hmac.compare_digest
+    calls = []
+
+    def spy_compare_digest(left, right):
+        calls.append((left, right))
+        return real_compare_digest(left, right)
+
+    monkeypatch.setattr(bridge_main.hmac, "compare_digest", spy_compare_digest)
+
+    assert bridge_main._consumer_for_credential("first-consumer-key") == "first-consumer"
+    assert len(calls) == 2
+    assert bridge_main._consumer_for_credential("wrong-key") is None
+    assert len(calls) == 4

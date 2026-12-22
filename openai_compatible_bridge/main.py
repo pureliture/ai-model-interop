@@ -705,18 +705,24 @@ def _bearer_credential(authorization: str | None) -> str | None:
     return None
 
 
+def _consumer_for_credential(credential: str | None) -> str | None:
+    if credential is None:
+        return None
+    candidate = credential.encode("utf-8")
+    matched_consumer = None
+    for consumer_key, consumer in _bridge_consumer_keys().items():
+        if hmac.compare_digest(candidate, consumer_key.encode("utf-8")):
+            matched_consumer = consumer
+    return matched_consumer
+
+
 def _wrapper_credential_valid(credential: str | None) -> bool:
     consumer_keys = _bridge_consumer_keys()
     if BRIDGE_API_KEY and credential is not None and hmac.compare_digest(
         credential.encode("utf-8"), BRIDGE_API_KEY.encode("utf-8")
     ):
         return True
-    consumer_key_matches = False
-    if credential is not None:
-        candidate = credential.encode("utf-8")
-        for consumer_key in consumer_keys:
-            consumer_key_matches |= hmac.compare_digest(candidate, consumer_key.encode("utf-8"))
-    if consumer_key_matches:
+    if _consumer_for_credential(credential) is not None:
         return True
     return not BRIDGE_API_KEY and not consumer_keys
 
@@ -739,7 +745,7 @@ def _request_key_consumer(request: Request) -> str | None:
         credential = request.headers.get("x-api-key")
     if credential is None:
         return None
-    return _bridge_consumer_keys().get(credential)
+    return _consumer_for_credential(credential)
 
 
 def _invalid_consumer_id_response(*, param: str = "X-Consumer-Id") -> JSONResponse:
