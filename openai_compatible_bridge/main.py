@@ -165,6 +165,18 @@ def _bridge_consumer_keys() -> dict[str, str]:
     return _parse_bridge_consumer_keys_json(os.getenv("BRIDGE_CONSUMER_KEYS_JSON", ""))
 
 
+_CORS_ALLOW_HEADERS = [
+    "Authorization",
+    "Content-Type",
+    "x-api-key",
+    "X-Consumer-Id",
+    "anthropic-version",
+    "anthropic-beta",
+    "X-Vertex-Task-Type",
+    "X-Vertex-Title",
+]
+
+
 def _cors_allow_origins() -> list[str]:
     origins = []
     for origin in os.getenv("BRIDGE_CORS_ALLOW_ORIGINS", "").split(","):
@@ -1204,14 +1216,7 @@ if _module_cors_allow_origins:
         CORSMiddleware,
         allow_origins=_module_cors_allow_origins,
         allow_methods=["GET", "POST", "OPTIONS"],
-        allow_headers=[
-            "Authorization",
-            "Content-Type",
-            "x-api-key",
-            "X-Consumer-Id",
-            "anthropic-version",
-            "anthropic-beta",
-        ],
+        allow_headers=_CORS_ALLOW_HEADERS,
         allow_credentials=False,
     )
 app.add_middleware(BaseHTTPMiddleware, dispatch=_browser_origin_dispatch)
@@ -4743,14 +4748,7 @@ def create_app(
             CORSMiddleware,
             allow_origins=cors_allow_origins,
             allow_methods=["GET", "POST", "OPTIONS"],
-            allow_headers=[
-                "Authorization",
-                "Content-Type",
-                "x-api-key",
-                "X-Consumer-Id",
-                "anthropic-version",
-                "anthropic-beta",
-            ],
+            allow_headers=_CORS_ALLOW_HEADERS,
             allow_credentials=False,
         )
     bridge_app.add_middleware(BaseHTTPMiddleware, dispatch=_registry_hot_reload_dispatch)

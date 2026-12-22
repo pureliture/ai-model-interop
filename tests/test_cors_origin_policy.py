@@ -63,6 +63,23 @@ def test_configured_origin_gets_cors_preflight_and_other_origin_is_rejected(monk
     assert "access-control-allow-origin" not in rejected.headers
 
 
+def test_configured_origin_allows_vertex_embedding_header_preflight(monkeypatch):
+    with _client(monkeypatch, "http://localhost:3000") as client:
+        response = client.options(
+            "/v1/embeddings",
+            headers={
+                "Origin": "http://localhost:3000",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": (
+                    "x-vertex-task-type, x-vertex-title, authorization, content-type"
+                ),
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == "http://localhost:3000"
+
+
 def test_wildcard_origin_is_ignored(monkeypatch):
     with _client(monkeypatch, "*") as client:
         response = client.get("/healthz", headers={"Origin": "https://untrusted.example"})
