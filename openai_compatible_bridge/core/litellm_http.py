@@ -205,9 +205,9 @@ class UpstreamStreamProvenance:
     already materialized, e.g. mock transports) — both end up in `feed_bytes`.
     Line endings are normalized (CRLF/bare CR → LF) exactly like the observation
     gate: CR emits immediately and a split CRLF drops the LF at the next chunk's
-    head. The line buffer and per-event data accumulation are bounded at 64 KiB;
-    overflow latches fail-closed (provenance can never validate afterwards) while
-    the underlying bytes still pass through untouched.
+    head. The line buffer and per-event data accumulation are bounded at 64 KiB
+    of UTF-8 bytes; overflow latches fail-closed (provenance can never validate
+    afterwards) while the underlying bytes still pass through untouched.
     """
 
     _ERROR_EVENT_NAMES = frozenset({"error", "response.failed", "response.error"})
@@ -227,9 +227,10 @@ class UpstreamStreamProvenance:
         self.saw_error_event = False
         self._decoder = codecs.getincrementaldecoder("utf-8")()
         self._line_buffer = ""
+        self._line_buffer_bytes = 0
         self._event_name: str | None = None
         self._event_data: list[str] = []
-        self._event_data_chars = 0
+        self._event_data_bytes = 0
         self._crlf_pending_lf = False
         self._overflowed = False
 
@@ -249,17 +250,22 @@ class UpstreamStreamProvenance:
         if text.endswith("\r"):
             self._crlf_pending_lf = True
         if text:
-            self._line_buffer += text.replace("\r\n", "\n").replace("\r", "\n")
+            segment = text.replace("\r\n", "\n").replace("\r", "\n")
+            self._line_buffer += segment
+            self._line_buffer_bytes += len(segment.encode("utf-8"))
         try:
             while "\n" in self._line_buffer:
                 line, self._line_buffer = self._line_buffer.split("\n", 1)
+                self._line_buffer_bytes -= len(line.encode("utf-8")) + 1
                 self._feed_line(line)
                 if self._overflowed:
                     return
             if final and self._line_buffer:
                 line, self._line_buffer = self._line_buffer, ""
+                self._line_buffer_bytes = 0
                 self._feed_line(line)
-            if len(self._line_buffer) > self.BUFFER_LIMIT:
+            pending_bytes = len(self._decoder.getstate()[0])
+            if self._line_buffer_bytes + pending_bytes > self.BUFFER_LIMIT:
                 self._overflow()
         except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
             return
@@ -269,9 +275,10 @@ class UpstreamStreamProvenance:
         # provenance. Passthrough is unaffected — this is only a mirror.
         self._overflowed = True
         self._line_buffer = ""
+        self._line_buffer_bytes = 0
         self._event_name = None
         self._event_data = []
-        self._event_data_chars = 0
+        self._event_data_bytes = 0
 
     def _feed_line(self, line: str) -> None:
         if self._overflowed:
@@ -280,11 +287,13 @@ class UpstreamStreamProvenance:
             self._event_name = line[len("event:"):].strip() or None
         elif line.startswith("data:"):
             data = line[len("data:"):].strip()
-            if self._event_data_chars + len(data) + 1 > self.BUFFER_LIMIT:
+            separator_size = 1 if self._event_data else 0
+            data_size = separator_size + len(data.encode("utf-8"))
+            if self._event_data_bytes + data_size > self.BUFFER_LIMIT:
                 self._overflow()
                 return
             self._event_data.append(data)
-            self._event_data_chars += len(data) + 1
+            self._event_data_bytes += data_size
         elif line == "":
             self._complete_event()
 
@@ -292,7 +301,7 @@ class UpstreamStreamProvenance:
         event_name, data_lines = self._event_name, self._event_data
         self._event_name = None
         self._event_data = []
-        self._event_data_chars = 0
+        self._event_data_bytes = 0
         if not data_lines:
             return
         if event_name in self._ERROR_EVENT_NAMES:
@@ -311,7 +320,7 @@ class UpstreamStreamProvenance:
             self.saw_error_event = True
             return
         response = payload.get("response")
-        if isinstance(response, dict) and response.get("status") in {"failed", "cancelled"}:
+        if isinstance(response, dict) and response.get("status") in {"failed", "cancelled", "error"}:
             self.saw_error_event = True
             return
         if payload.get("status") in {"failed", "cancelled", "error"}:
