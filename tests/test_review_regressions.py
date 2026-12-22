@@ -1991,6 +1991,17 @@ def test_provenance_scalar_error_is_error_evidence():
     assert provenance.saw_valid_event is False
 
 
+def test_provenance_nested_response_error_status_rejected_consistently():
+    """A nested response status of error is negative evidence in both the raw
+    provenance tracker and the native-stream observation verdict."""
+    payload = {"type": "response.created", "response": {"status": "error"}}
+    frame = ("data: " + json.dumps(payload, separators=(",", ":")) + "\n\n").encode()
+    provenance = _provenance_after(frame)
+    assert provenance.saw_error_event is True
+    assert provenance.saw_valid_event is False
+    assert main._stream_observation_verdict(payload, "responses") is False
+
+
 def test_provenance_crlf_and_bare_cr_parsing():
     """CRLF, split-CRLF across feeds, and bare CR all frame events identically."""
     from openai_compatible_bridge.core.litellm_http import UpstreamStreamProvenance
@@ -2019,6 +2030,31 @@ def test_provenance_line_buffer_overflow_fail_closed():
     assert provenance.saw_valid_event is False  # latched fail-closed
 
 
+def test_provenance_multibyte_line_buffer_overflow_fail_closed():
+    """The line-buffer bound is UTF-8 bytes, not Python characters: Korean text
+    below 64 Ki characters can still exceed 64 KiB, even when a multibyte
+    sequence is split across chunks."""
+    from openai_compatible_bridge.core.litellm_http import UpstreamStreamProvenance
+    limit = UpstreamStreamProvenance.BUFFER_LIMIT
+    payload = "가" * (limit // 3 + 1)  # 3 UTF-8 bytes per character
+    raw = payload.encode("utf-8")
+    assert len(payload) < limit < len(raw)
+    split = limit // 2 + 2
+    assert split % len("가".encode("utf-8")) != 0  # split inside one Korean character
+
+    provenance = UpstreamStreamProvenance()
+    provenance.feed_bytes(raw[:split])
+    assert provenance._overflowed is False
+    provenance.feed_bytes(raw[split:])
+    assert provenance._overflowed is True
+    assert provenance._line_buffer == ""
+    assert provenance._event_data == []
+    assert provenance._event_data_bytes == 0
+    assert provenance.saw_valid_event is False
+    provenance.feed_bytes(b'\ndata: {"type":"message_start"}\n\n', final=True)
+    assert provenance.saw_valid_event is False  # latched fail-closed
+
+
 def test_provenance_event_data_overflow_fail_closed():
     """Per-event data accumulation beyond 64 KiB (many small lines, one event)
     trips the same fail-closed bound."""
@@ -2030,6 +2066,73 @@ def test_provenance_event_data_overflow_fail_closed():
     assert provenance._overflowed is True
     assert provenance._event_data == []
     assert provenance.saw_valid_event is False
+
+
+def test_provenance_multibyte_event_data_overflow_fail_closed():
+    """Per-event data is also byte-bounded: Korean data lines below 64 Ki
+    characters overflow once their UTF-8 encoding exceeds 64 KiB. The first
+    multibyte sequence is deliberately split across feed boundaries."""
+    from openai_compatible_bridge.core.litellm_http import UpstreamStreamProvenance
+    limit = UpstreamStreamProvenance.BUFFER_LIMIT
+    data = "가" * 3000
+    repetitions = 8
+    raw = (("data: " + data + "\n") * repetitions).encode("utf-8")
+    assert len(data) * repetitions + (repetitions - 1) < limit
+    assert len(data.encode("utf-8")) * repetitions + (repetitions - 1) > limit
+    split = raw.index("가".encode("utf-8")) + 1  # inside the first Korean character
+
+    provenance = UpstreamStreamProvenance()
+    provenance.feed_bytes(raw[:split])
+    assert provenance._overflowed is False
+    provenance.feed_bytes(raw[split:])
+    assert provenance._overflowed is True
+    assert provenance._line_buffer == ""
+    assert provenance._event_data == []
+    assert provenance._event_data_bytes == 0
+    assert provenance.saw_valid_event is False
+    provenance.feed_bytes(b'\ndata: {"type":"message_start"}\n\n', final=True)
+    assert provenance.saw_valid_event is False  # latched fail-closed
+
+
+def test_provenance_exact_utf8_byte_boundaries():
+    """Exactly 64 KiB is accepted; one byte over is overflow. The line case is
+    fed byte-by-byte to exercise incremental accounting, decoder-pending bytes
+    count toward the same strict cap, and event data uses exact joined length."""
+    from openai_compatible_bridge.core.litellm_http import UpstreamStreamProvenance
+    limit = UpstreamStreamProvenance.BUFFER_LIMIT
+
+    line_exact = UpstreamStreamProvenance()
+    for byte in b"x" * limit:
+        line_exact.feed_bytes(bytes([byte]))
+    assert line_exact._overflowed is False
+    assert line_exact._line_buffer_bytes == limit
+    assert len(line_exact._line_buffer.encode("utf-8")) == limit
+    line_exact.feed_bytes(b"x")
+    assert line_exact._overflowed is True
+    assert line_exact._line_buffer_bytes == 0
+    assert line_exact.saw_valid_event is False
+
+    pending = UpstreamStreamProvenance()
+    ga_bytes = "가".encode("utf-8")
+    pending.feed_bytes(b"x" * (limit - 1) + ga_bytes[:1])
+    assert pending._overflowed is False
+    assert pending._line_buffer_bytes + len(pending._decoder.getstate()[0]) == limit
+    pending.feed_bytes(ga_bytes[1:2])
+    assert pending._overflowed is True
+
+    first_data = b"x" * 100
+    second_data = b"y" * (limit - len(first_data) - 1)  # one join separator
+    assert len(first_data) + 1 + len(second_data) == limit
+    event_exact = UpstreamStreamProvenance()
+    event_exact.feed_bytes(b"data: " + first_data + b"\ndata: " + second_data + b"\n")
+    assert event_exact._overflowed is False
+    assert event_exact._event_data_bytes == limit
+
+    event_overflow = UpstreamStreamProvenance()
+    event_overflow.feed_bytes(b"data: " + first_data + b"\ndata: " + second_data + b"x\n")
+    assert event_overflow._overflowed is True
+    assert event_overflow._event_data_bytes == 0
+    assert event_overflow.saw_valid_event is False
 
 
 def test_gate_verdict_scalar_error_rejects():
@@ -2113,7 +2216,17 @@ def test_wave3_responses_valid_bare_cr_upstream_observed(monkeypatch, discovery_
             }) as response:
                 assert response.status_code == 200
                 body = response.read()
-            assert b"output_text" in body or len(body) > 0  # non-vacuous: stream flowed
+            frames = [
+                json.loads(line[len("data:"):].strip())
+                for line in body.decode("utf-8").splitlines()
+                if line.startswith("data:")
+            ]
+            streamed_text = "".join(
+                frame.get("delta", "")
+                for frame in frames
+                if frame.get("type") == "response.output_text.delta"
+            )
+            assert streamed_text == "hi"  # non-vacuous: upstream content, not just a skeleton
             ids = {row["id"] for row in client.get("/v1/models").json()["data"]}
             assert "jetbrains:claude-w3barcr-1" in ids
             assert client.get("/v1/models/jetbrains:claude-w3barcr-1").status_code == 200

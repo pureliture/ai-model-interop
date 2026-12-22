@@ -1540,7 +1540,7 @@ def _stream_observation_verdict(payload: Any, protocol: str, *, event_name: str 
     if event_type in {"response.failed", "response.error"}:
         return False
     response = payload.get("response")
-    if isinstance(response, dict) and response.get("status") in {"failed", "cancelled"}:
+    if isinstance(response, dict) and response.get("status") in {"failed", "cancelled", "error"}:
         return False
     if payload.get("status") in {"failed", "cancelled", "error"}:
         return False
