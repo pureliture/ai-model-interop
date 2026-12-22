@@ -398,6 +398,86 @@ def test_jar_vision_advertises_images_without_manual_allowlist(monkeypatch):
         assert rows["jetbrains:gemini-unknown"]["input"] == ["text", "image"]
 
 
+def test_dynamic_jetbrains_retrieve_infers_anthropic_image_capability(monkeypatch):
+    monkeypatch.setattr(main, "discovery_from_env", lambda: discovery.JunieDiscovery(enabled=False))
+    app = _app_with_discovery(_FakeJetBrains())
+    with TestClient(app) as client:
+        # Unobserved dynamic ids must stay 404 — only upstream-accepted models are retrievable.
+        assert client.get("/v1/models/jetbrains:claude-sonnet-5-6").status_code == 404
+        app.state.observed_jetbrains_models = {"jetbrains:claude-sonnet-5-6": None}
+        response = client.get("/v1/models/jetbrains:claude-sonnet-5-6")
+        assert response.status_code == 200
+        row = response.json()
+        assert row["input"] == ["text", "image"]
+        assert row["capabilities"]["images"] is True
+        # With no discovered sibling there is nothing to inherit limits from.
+        assert "context_length" not in row
+        assert client.get("/v1/models/not-jetbrains-dynamic").status_code == 404
+
+
+def test_inherit_jetbrains_limits_prefers_longest_family_prefix():
+    rows = {
+        "jetbrains:claude-opus-5": {"provider_model": "claude-opus-5", "context_length": 1000000, "max_tokens": 128000},
+        "jetbrains:claude-sonnet-5-5": {"provider_model": "claude-sonnet-5-5", "context_length": 1000000, "max_tokens": 128000},
+        "jetbrains:claude-haiku-5-5": {"provider_model": "claude-haiku-5-5", "context_length": 1000000, "max_tokens": 64000},
+    }
+    assert main._inherit_jetbrains_limits("claude-sonnet-5-6", rows) == {"context_length": 1000000, "max_tokens": 128000}
+    assert main._inherit_jetbrains_limits("claude-haiku-5-7", rows) == {"context_length": 1000000, "max_tokens": 64000}
+    # An unrelated vendor shares no `-`-bounded prefix and donates nothing.
+    assert main._inherit_jetbrains_limits("gemini-9-ultra", rows) == {}
+    assert main._inherit_jetbrains_limits("claude-sonnet-5-6", {}) == {}
+    # Rows without usable limits never win, even with the longest prefix.
+    partial = {"jetbrains:claude-sonnet-5-5": {"provider_model": "claude-sonnet-5-5"}}
+    assert main._inherit_jetbrains_limits("claude-sonnet-5-6", partial) == {}
+
+
+def test_observed_dynamic_model_joins_list_with_inherited_limits(monkeypatch):
+    async def fetch(*args):
+        return discovery.parse_models(_result("v1:12:jetbrains-ai:claude-sonnet-5-5"))
+
+    async def metadata(pattern):
+        return {"claude-sonnet-5-5": {"context_length": 1000000, "max_tokens": 128000}}
+
+    monkeypatch.setenv("JUNIE_DISCOVERY_JAR", "/installed/junie.jar")
+    monkeypatch.setattr(discovery, "_fetch", fetch)
+    monkeypatch.setattr(discovery, "_jar_metadata", metadata)
+    monkeypatch.setattr(main, "discovery_from_env", lambda: discovery.JunieDiscovery(enabled=True))
+    app = _app_with_discovery(_FakeJetBrains())
+    with TestClient(app) as client:
+        def ids():
+            return {row["id"]: row for row in client.get("/v1/models").json()["data"]}
+
+        assert "jetbrains:claude-sonnet-5-6" not in ids()
+        body = {"model": "jetbrains:claude-sonnet-5-6", "max_tokens": 64,
+                "messages": [{"role": "user", "content": "hello"}]}
+        assert client.post("/v1/chat/completions", json=body).status_code == 200
+
+        rows = ids()
+        row = rows["jetbrains:claude-sonnet-5-6"]
+        assert row["context_length"] == 1000000
+        assert row["max_tokens"] == 128000
+        assert row["input"] == ["text", "image"]
+        # The discovery row keeps its authoritative shape and is not duplicated.
+        assert list(rows).count("jetbrains:claude-sonnet-5-5") == 1
+        # Retrieve agrees with the advertised list row.
+        retrieved = client.get("/v1/models/jetbrains:claude-sonnet-5-6").json()
+        assert retrieved["context_length"] == 1000000
+        assert retrieved["max_tokens"] == 128000
+
+
+def test_observe_dynamic_jetbrains_model_rejects_malformed_ids(monkeypatch):
+    monkeypatch.setattr(main, "discovery_from_env", lambda: discovery.JunieDiscovery(enabled=False))
+    app = _app_with_discovery(_FakeJetBrains())
+    with TestClient(app) as client:
+        state = app.state
+        for rejected in ("jetbrains:", "jetbrains:../../secret", "claude-sonnet-5-6", "", None):
+            main._observe_dynamic_jetbrains_model(state, rejected)
+        main._observe_dynamic_jetbrains_model(state, "jetbrains:claude-sonnet-5-6")
+        assert list(state.observed_jetbrains_models) == ["jetbrains:claude-sonnet-5-6"]
+        rows = {row["id"] for row in client.get("/v1/models").json()["data"]}
+        assert "jetbrains:../../secret" not in rows
+
+
 def _app_with_discovery(fake):
     app = main.create_app(embedding_client_factory=_FakeProvider, chat_client_factory=_FakeProvider,
         rerank_client_factory=_FakeProvider, ollama_chat_client_factory=_FakeProvider,

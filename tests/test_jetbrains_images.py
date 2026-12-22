@@ -120,3 +120,17 @@ def test_image_capability_advertised_only_when_configured(monkeypatch):
     row = main._discovered_jetbrains_model_object("jetbrains:gpt-test", cfg)
     assert row["input"] == ["text", "image"]
     assert row["capabilities"]["images"] is True
+
+
+def test_anthropic_protocol_advertises_image_support_without_static_env_entry(monkeypatch):
+    cfg = {
+        "provider": "jetbrains",
+        "kind": "chat",
+        "provider_model": "claude-sonnet-5-6",
+        "reasoning_efforts": ["low", "max"],
+    }
+    monkeypatch.delenv("JETBRAINS_AI_IMAGE_MODELS", raising=False)
+    row = main._discovered_jetbrains_model_object("jetbrains:claude-sonnet-5-6", cfg)
+    assert row["input"] == ["text", "image"]
+    assert row["capabilities"]["images"] is True
+    assert row["supported_reasoning_levels"][-1] == {"effort": "max"}

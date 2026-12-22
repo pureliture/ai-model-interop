@@ -185,6 +185,173 @@ class _ObservedStreamingResponse:
                 await self._response.aclose()
 
 
+class UpstreamStreamProvenance:
+    """Raw upstream SSE evidence observed at the transport byte-stream level.
+
+    LiteLLM's protocol transformations fabricate response skeleton events (e.g.
+    `message_start`, `response.created`) when a stream opens — before or without
+    any upstream byte — so transformed events alone cannot prove upstream
+    acceptance. This tracker watches the actual upstream response bytes. Only a
+    complete SSE event whose data is a *protocol-shaped* payload (Anthropic or
+    Responses event types, or an OpenAI chat-completion chunk shape) is positive
+    evidence; empty/whitespace/non-JSON/non-dict data, keep-alive pings, and
+    unknown types stay inconclusive, and error-named or error-shaped events are
+    negative evidence. Dynamic-model observation on transformed paths must consult
+    this before committing, so empty, garbage, or error-only upstreams never
+    observe a model.
+
+    Bytes are fed either incrementally (live streaming responses, through
+    `_ProvenanceByteStream`) or in one shot (buffered responses whose content is
+    already materialized, e.g. mock transports) — both end up in `feed_bytes`.
+    Line endings are normalized (CRLF/bare CR → LF) exactly like the observation
+    gate: CR emits immediately and a split CRLF drops the LF at the next chunk's
+    head. The line buffer and per-event data accumulation are bounded at 64 KiB;
+    overflow latches fail-closed (provenance can never validate afterwards) while
+    the underlying bytes still pass through untouched.
+    """
+
+    _ERROR_EVENT_NAMES = frozenset({"error", "response.failed", "response.error"})
+    _ANTHROPIC_VALID_EVENTS = frozenset({
+        "message_start", "content_block_start", "content_block_delta",
+        "content_block_stop", "message_delta", "message_stop",
+    })
+    _RESPONSES_VALID_EVENTS = frozenset({
+        "response.created", "response.in_progress", "response.output_item.added",
+        "response.content_part.added", "response.output_text.delta", "response.output_text.done",
+        "response.completed", "response.incomplete",
+    })
+    BUFFER_LIMIT = 64 * 1024
+
+    def __init__(self) -> None:
+        self.saw_valid_event = False
+        self.saw_error_event = False
+        self._decoder = codecs.getincrementaldecoder("utf-8")()
+        self._line_buffer = ""
+        self._event_name: str | None = None
+        self._event_data: list[str] = []
+        self._event_data_chars = 0
+        self._crlf_pending_lf = False
+        self._overflowed = False
+
+    def feed_bytes(self, chunk: bytes, *, final: bool = False) -> None:
+        if self._overflowed:
+            return
+        try:
+            text = self._decoder.decode(chunk) if chunk else ""
+            if final:
+                text += self._decoder.decode(b"", final=True)
+        except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
+            return
+        if self._crlf_pending_lf and text:
+            if text.startswith("\n"):
+                text = text[1:]
+            self._crlf_pending_lf = False
+        if text.endswith("\r"):
+            self._crlf_pending_lf = True
+        if text:
+            self._line_buffer += text.replace("\r\n", "\n").replace("\r", "\n")
+        try:
+            while "\n" in self._line_buffer:
+                line, self._line_buffer = self._line_buffer.split("\n", 1)
+                self._feed_line(line)
+                if self._overflowed:
+                    return
+            if final and self._line_buffer:
+                line, self._line_buffer = self._line_buffer, ""
+                self._feed_line(line)
+            if len(self._line_buffer) > self.BUFFER_LIMIT:
+                self._overflow()
+        except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
+            return
+
+    def _overflow(self) -> None:
+        # Fail-closed: unbounded input must neither grow memory nor ever validate
+        # provenance. Passthrough is unaffected — this is only a mirror.
+        self._overflowed = True
+        self._line_buffer = ""
+        self._event_name = None
+        self._event_data = []
+        self._event_data_chars = 0
+
+    def _feed_line(self, line: str) -> None:
+        if self._overflowed:
+            return
+        if line.startswith("event:"):
+            self._event_name = line[len("event:"):].strip() or None
+        elif line.startswith("data:"):
+            data = line[len("data:"):].strip()
+            if self._event_data_chars + len(data) + 1 > self.BUFFER_LIMIT:
+                self._overflow()
+                return
+            self._event_data.append(data)
+            self._event_data_chars += len(data) + 1
+        elif line == "":
+            self._complete_event()
+
+    def _complete_event(self) -> None:
+        event_name, data_lines = self._event_name, self._event_data
+        self._event_name = None
+        self._event_data = []
+        self._event_data_chars = 0
+        if not data_lines:
+            return
+        if event_name in self._ERROR_EVENT_NAMES:
+            self.saw_error_event = True
+            return
+        data = "\n".join(data_lines).strip()
+        if not data or data == "[DONE]":
+            return  # empty / whitespace-only / stream terminator — inconclusive
+        try:
+            payload = json.loads(data)
+        except (ValueError, TypeError, RecursionError):
+            return  # non-JSON — inconclusive
+        if not isinstance(payload, dict) or not payload:
+            return  # non-dict or empty object — inconclusive
+        if payload.get("type") in self._ERROR_EVENT_NAMES or bool(payload.get("error")):
+            self.saw_error_event = True
+            return
+        response = payload.get("response")
+        if isinstance(response, dict) and response.get("status") in {"failed", "cancelled"}:
+            self.saw_error_event = True
+            return
+        if payload.get("status") in {"failed", "cancelled", "error"}:
+            self.saw_error_event = True
+            return
+        # Positive evidence requires a protocol-shaped payload — never a ping,
+        # an unknown type, or a shapeless object.
+        event_type = payload.get("type")
+        if event_type in self._ANTHROPIC_VALID_EVENTS or event_type in self._RESPONSES_VALID_EVENTS:
+            self.saw_valid_event = True
+            return
+        if event_type is None:
+            # OpenAI chat-completion chunks carry no `type` — recognize the wire shape.
+            if payload.get("object") == "chat.completion.chunk":
+                self.saw_valid_event = True
+                return
+            choices = payload.get("choices")
+            if isinstance(choices, list) and choices:
+                self.saw_valid_event = True
+                return
+
+
+class _ProvenanceByteStream(httpx.AsyncByteStream):
+    """Wraps a live upstream response byte stream, mirroring bytes into the
+    provenance tracker while passing them through unaltered."""
+
+    def __init__(self, inner: httpx.AsyncByteStream, provenance: UpstreamStreamProvenance) -> None:
+        self._inner = inner
+        self._provenance = provenance
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        async for chunk in self._inner:
+            self._provenance.feed_bytes(chunk)
+            yield chunk
+        self._provenance.feed_bytes(b"", final=True)
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
 class MeteredLiteLLMHTTPHandler(AsyncHTTPHandler):
     """SDK handler whose request hook owns admission and whose response hook retains wire bytes."""
 
@@ -206,6 +373,7 @@ class MeteredLiteLLMHTTPHandler(AsyncHTTPHandler):
         self._reservation = None
         self.admission_error: CostBudgetExceeded | CostConfigError | CostSubsystemUnhealthy | None = None
         self.last_response: httpx.Response | None = None
+        self.upstream_provenance: UpstreamStreamProvenance | None = None
         super().__init__(
             timeout=timeout,
             ssl_verify=ssl_verify,
@@ -217,6 +385,7 @@ class MeteredLiteLLMHTTPHandler(AsyncHTTPHandler):
     async def _before_send(self, request: httpx.Request) -> None:
         self.record_usage(None)  # Holds an earlier failed wire attempt if the SDK reconnects.
         self.last_response = None
+        self.upstream_provenance = None
         strip_headers(request.headers, self._strip_header_names)
         for name, value in self._inject_headers.items():
             request.headers[name] = value
@@ -228,6 +397,17 @@ class MeteredLiteLLMHTTPHandler(AsyncHTTPHandler):
 
     async def _capture_response(self, response: httpx.Response) -> None:
         self.last_response = response
+        content_type = response.headers.get("content-type", "").lower()
+        if not content_type.startswith("text/event-stream"):
+            return
+        self.upstream_provenance = UpstreamStreamProvenance()
+        buffered = getattr(response, "_content", None)
+        if isinstance(buffered, (bytes, bytearray)) and buffered:
+            # Pre-materialized bodies (mock transports, buffered reads) never flow
+            # through the byte stream — parse them directly instead.
+            self.upstream_provenance.feed_bytes(bytes(buffered), final=True)
+        elif hasattr(response, "stream"):
+            response.stream = _ProvenanceByteStream(response.stream, self.upstream_provenance)
 
     def record_usage(self, usage: NormalizedUsage | None) -> None:
         reservation, self._reservation = self._reservation, None

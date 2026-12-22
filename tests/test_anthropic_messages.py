@@ -116,7 +116,7 @@ def test_claude_code_dynamic_routing_and_effort_mapping_across_gpt_grok_claude()
             r_claude = client.post(
                 "/v1/messages",
                 json={
-                    "model": "jetbrains:claude-sonnet-4-5",
+                    "model": "jetbrains:claude-sonnet-5-6",
                     "max_tokens": 8192,
                     "output_config": {"effort": "medium"},
                     "tools": [{"name": "bash", "input_schema": {"type": "object"}}],
@@ -129,7 +129,10 @@ def test_claude_code_dynamic_routing_and_effort_mapping_across_gpt_grok_claude()
             assert captured[2][0] == "/v1/messages"
             assert captured[2][1] == "anthropic"
             assert captured[2][2]["output_config"] == {"effort": "medium"}
-            assert captured[2][2]["thinking"] == {"type": "adaptive"}
+            assert captured[2][2]["thinking"] == {
+                "type": "adaptive",
+                "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+            }
             assert captured[2][2]["max_tokens"] == 8192
             assert captured[2][2]["tool_choice"] == {"type": "auto"}
 

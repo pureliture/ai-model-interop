@@ -67,7 +67,7 @@ def test_codex_to_claude_non_stream_and_sse_stream() -> None:
             res = client.post(
                 "/v1/responses",
                 json={
-                    "model": "jetbrains:claude-sonnet-4-5",
+                    "model": "jetbrains:claude-sonnet-5-6",
                     "instructions": "You are Codex.",
                     "input": "Analyze UserService.",
                     "reasoning": {"effort": "high"},
@@ -92,7 +92,10 @@ def test_codex_to_claude_non_stream_and_sse_stream() -> None:
             # Verify upstream Anthropic request passes effort through without budget/max_tokens rewrite
             assert captured_bodies[0]["system"] == "You are Codex."
             assert captured_bodies[0]["output_config"] == {"effort": "high"}
-            assert captured_bodies[0]["thinking"] == {"type": "adaptive"}
+            assert captured_bodies[0]["thinking"] == {
+                "type": "adaptive",
+                "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+            }
             assert captured_bodies[0]["max_tokens"] == 2048
 
             # SSE streaming

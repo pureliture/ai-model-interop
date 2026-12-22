@@ -86,9 +86,61 @@ def _usage(prompt_tokens: Any, completion_tokens: Any, total_tokens: Any = None)
     }
 
 
-def _anthropic_usage(payload: Any) -> dict[str, int]:
+def input_transformations_summary(payload: Any) -> str | None:
+    """One-line summary of server-reported `input_transformations`, or None.
+
+    Anthropic can report transformations it applied to the request input on
+    `message_start`/`message_delta` stream events and on non-stream responses.
+    Because this bridge's own legacy conversions also reorder or merge content,
+    these reports are the only signal that distinguishes upstream rewrites from
+    bridge-induced ones, so they must stay observable rather than dropped.
+    """
+    if not isinstance(payload, dict):
+        return None
+    transformations = payload.get("input_transformations")
+    if not isinstance(transformations, list) or not transformations:
+        return None
+    kinds = []
+    for item in transformations:
+        if isinstance(item, dict):
+            kinds.append(str(item.get("type") or "unknown"))
+        else:
+            kinds.append("unknown")
+    return ",".join(kinds)
+
+
+def _valid_counter(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _anthropic_usage(payload: Any) -> dict[str, Any]:
+    """Normalize Anthropic usage into the bridge's OpenAI-shaped usage dict.
+
+    Anthropic reports `input_tokens` as the *uncached* remainder only, with cache
+    reads and writes in separate counters. OpenAI-shaped consumers — public Chat
+    Completions/Responses responses and the flat-rate cost accounting alike —
+    expect the headline input count to be the total input, so `prompt_tokens`
+    here is `input + cache_read + cache_creation` and the read share surfaces as
+    standard `prompt_tokens_details.cached_tokens`. The native counters are kept
+    alongside for per-call accounting and private-loop sums; public boundaries
+    strip them (they are not part of the OpenAI schema). Because nothing else
+    prices cache tokens separately, counting them once inside `prompt_tokens` is
+    an approximation that neither double-counts nor drops them.
+    """
     usage = payload.get("usage", {}) if isinstance(payload, dict) else {}
-    normalized = _usage(usage.get("input_tokens"), usage.get("output_tokens"), usage.get("total_tokens"))
+    input_tokens = usage.get("input_tokens")
+    try:
+        base_input = max(0, int(input_tokens or 0))
+    except (TypeError, ValueError):
+        base_input = 0
+    cache_read_valid = _valid_counter(usage.get("cache_read_input_tokens"))
+    cache_creation_valid = _valid_counter(usage.get("cache_creation_input_tokens"))
+    prompt_input = base_input + (cache_read_valid or 0) + (cache_creation_valid or 0)
+    normalized: dict[str, Any] = _usage(prompt_input, usage.get("output_tokens"), None)
+    if cache_read_valid is not None:
+        normalized["prompt_tokens_details"] = {"cached_tokens": cache_read_valid}
     # Preserve native cache counters for per-call accounting and private-loop sums.
     # Missing counters must stay missing rather than becoming measured zeroes.
     for key in ("cache_read_input_tokens", "cache_creation_input_tokens"):

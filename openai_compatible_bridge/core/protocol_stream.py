@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sys
 from typing import Any
@@ -10,9 +11,9 @@ import httpx
 from openai_compatible_bridge.core.features import reasoning_replay_enabled
 from openai_compatible_bridge.core.transforms import (
     _anthropic_usage, _append_anthropic_turn, _clamp_xai_reasoning_effort, _google_contents_and_system,
+    input_transformations_summary,
     _google_json_object, _google_response_result, _google_tool_config, _google_tools,
-    _google_usage, _map_finish_reason, _openai_error_from_payload, _xai_input_messages, _xai_usage,
-)
+    _google_usage, _map_finish_reason, _openai_error_from_payload, _xai_input_messages, _xai_usage,)
 from openai_compatible_bridge.providers.vertex import (
     VertexAPIError, _apply_response_format, _coerce_openai_usage, _extract_message_text,
 )
@@ -52,6 +53,9 @@ def _reasoning_item(item: dict[str, Any]) -> dict[str, Any]:
     if isinstance(status, str) and status:
         out["status"] = status
     return out
+
+
+_logger = logging.getLogger(__name__)
 
 
 class ProtocolStream:
@@ -691,6 +695,9 @@ class ProtocolStream:
                     event_type = event.get("type")
                     if event_type == "message_start":
                         message = event.get("message", {}) or {}
+                        transformations = input_transformations_summary(message)
+                        if transformations is not None:
+                            _logger.info("anthropic stream reports input_transformations: %s", transformations)
                         usage = message.get("usage", {}) or {}
                         # Input/cache counters arrive at start; its output count is
                         # provisional, not a substitute for missing terminal usage.

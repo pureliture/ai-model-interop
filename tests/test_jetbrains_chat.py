@@ -275,7 +275,7 @@ def test_jetbrains_anthropic_consecutive_turn_merging_and_is_error() -> None:
 def test_jetbrains_reasoning_effort_mapping_and_rejection() -> None:
     # Anthropic passthrough: output_config.effort + adaptive thinking, no budget/max_tokens rewrite.
     anth_body = JetBrainsChatClient._build_anthropic_request_body(
-        model="claude-sonnet-4-5",
+        model="claude-sonnet-5-6",
         messages=[{"role": "user", "content": "think hard"}],
         max_tokens=1024,
         temperature=0.3,
@@ -285,10 +285,25 @@ def test_jetbrains_reasoning_effort_mapping_and_rejection() -> None:
         reasoning_effort="high",
     )
     assert anth_body["output_config"] == {"effort": "high"}
-    assert anth_body["thinking"] == {"type": "adaptive"}
+    assert anth_body["thinking"] == {
+        "type": "adaptive",
+        "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+    }
     assert anth_body["max_tokens"] == 1024
     assert anth_body["temperature"] == 0.3
     assert anth_body["top_p"] == 0.9
+
+    sonnet45_body = JetBrainsChatClient._build_anthropic_request_body(
+        model="claude-sonnet-4-5",
+        messages=[{"role": "user", "content": "think hard"}],
+        max_tokens=1024,
+        temperature=None,
+        top_p=None,
+        stop=None,
+        stream=False,
+        reasoning_effort="high",
+    )
+    assert sonnet45_body["thinking"] == {"type": "adaptive"}
 
     # OpenAI responses passthrough (no high/max rewrite).
     oai_body = JetBrainsChatClient._build_openai_request_body(

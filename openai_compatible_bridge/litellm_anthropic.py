@@ -94,6 +94,8 @@ async def _jetbrains_anthropic_auth_hook(context: LiteLLMRequestContext) -> Lite
         token,
         auth_mode=cfg.get("auth_mode") or getattr(context.upstream_client, "auth_mode", None),
         grazie_agent=cfg.get("grazie_agent") or getattr(context.upstream_client, "grazie_agent", None),
+        anthropic_beta=(context.extra_headers or {}).get("anthropic-beta"),
+        model_name=context.provider_model,
     )
     return LiteLLMAuthMaterial(
         headers=headers,
@@ -170,6 +172,7 @@ def anthropic_request_context(
     accounting: Any,
     stream: bool,
     transport: httpx.AsyncBaseTransport | None = None,
+    extra_headers: Mapping[str, str] | None = None,
 ) -> LiteLLMRequestContext:
     return LiteLLMRequestContext(
         upstream_client=chat_client,
@@ -178,6 +181,7 @@ def anthropic_request_context(
         accounting=accounting,
         stream=stream,
         transport=transport if transport is not None else getattr(chat_client, "litellm_transport", None),
+        extra_headers=extra_headers,
     )
 
 

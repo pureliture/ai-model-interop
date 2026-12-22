@@ -290,12 +290,12 @@ def test_native_xai_responses_nonstream_uses_grok_headers_without_encrypted_incl
 
 
 def test_native_anthropic_nonstream_wire_adaptive_reasoning_tools_and_usage(monkeypatch) -> None:
-    upstream_payload = anthropic_message_payload(model="claude-wave2", text="anthropic ok")
+    upstream_payload = anthropic_message_payload(model="claude-sonnet-5-6", text="anthropic ok")
     upstream_payload["usage"] = {"input_tokens": 3, "output_tokens": 2}
     response, captured, accounting = _run_nonstream(
         monkeypatch,
         protocol="anthropic_messages",
-        provider_model="claude-wave2",
+        provider_model="claude-sonnet-5-6",
         upstream_payload=upstream_payload,
     )
 
@@ -307,12 +307,16 @@ def test_native_anthropic_nonstream_wire_adaptive_reasoning_tools_and_usage(monk
     headers = dict(upstream_request.headers)
     assert headers["x-llm-model"] == "anthropic"
     assert headers["anthropic-version"] == "2023-06-01"
+    assert headers["anthropic-beta"] == "thinking-binding-controls-2026-08-01"
     assert headers["authorization"] == "Bearer jb-token"
     assert "x-api-key" not in headers
-    assert upstream_body["model"] == "claude-wave2"
+    assert upstream_body["model"] == "claude-sonnet-5-6"
     assert upstream_body["stream"] is False
     assert upstream_body["max_tokens"] == 17
-    assert upstream_body["thinking"] == {"type": "adaptive"}
+    assert upstream_body["thinking"] == {
+        "type": "adaptive",
+        "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+    }
     assert upstream_body["output_config"] == {"effort": "high"}
     assert upstream_body["tool_choice"] == {"type": "any"}
     assert upstream_body["tools"] == [

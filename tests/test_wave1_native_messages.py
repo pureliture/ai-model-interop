@@ -260,6 +260,9 @@ def test_native_messages_nonstream_wire_shape_headers_response_and_usage(monkeyp
     assert headers["x-llm-model"] == "anthropic"
     assert headers["x-keep-path"] == "true"
     assert headers["anthropic-version"] == "2023-06-01"
+    # claude-wave1b-test predates strict prefix binding, so the binding-controls
+    # beta must not be attached for it.
+    assert "anthropic-beta" not in headers
     assert "x-api-key" not in headers
 
     request_payload = _messages_payload()
@@ -281,6 +284,50 @@ def test_native_messages_nonstream_wire_shape_headers_response_and_usage(monkeyp
     assert accounting.records[0].prompt_tokens == 11
     assert accounting.records[0].completion_tokens == 7
     assert accounting.records[0].total_tokens == 18
+
+
+def test_native_messages_binding_controls_default_merge_and_explicit_behavior(monkeypatch) -> None:
+    monkeypatch.setenv("LITELLM_NATIVE_MESSAGES", "1")
+    captured: list[tuple[httpx.Request, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append((request, json.loads(request.content.decode())))
+        return httpx.Response(200, json=anthropic_message_payload(model="claude-sonnet-5-6"))
+
+    default_payload = {
+        "model": "jetbrains:claude-sonnet-5-6",
+        "max_tokens": 64,
+        "thinking": {"type": "adaptive"},
+        "messages": [{"role": "user", "content": "hello"}],
+    }
+    explicit_payload = {
+        **default_payload,
+        "thinking": {
+            "type": "adaptive",
+            "block_binding": {"prefix_mismatch_behavior": "error"},
+        },
+    }
+    jb = _native_jb(handler)
+    try:
+        with TestClient(_make_app(jb)) as client:
+            headers = {"anthropic-beta": "client-beta-1, thinking-binding-controls-2026-08-01"}
+            default_response = client.post("/v1/messages", json=default_payload, headers=headers)
+            explicit_response = client.post("/v1/messages", json=explicit_payload, headers=headers)
+    finally:
+        asyncio.run(jb.close())
+
+    assert default_response.status_code == 200, default_response.text
+    assert explicit_response.status_code == 200, explicit_response.text
+    assert len(captured) == 2
+    assert captured[0][1]["thinking"] == {
+        "type": "adaptive",
+        "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+    }
+    assert captured[1][1]["thinking"] == explicit_payload["thinking"]
+    for upstream_request, _body in captured:
+        assert upstream_request.headers["anthropic-beta"] == (
+            "thinking-binding-controls-2026-08-01,client-beta-1"
+        )
 
 
 def test_native_messages_effort_injects_adaptive_thinking_and_excludes_transport_overrides(monkeypatch) -> None:

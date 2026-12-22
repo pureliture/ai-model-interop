@@ -23,6 +23,7 @@ class LiteLLMRequestContext:
     accounting: Any
     stream: bool
     transport: httpx.AsyncBaseTransport | None = None
+    extra_headers: Mapping[str, str] | None = None
 
 
 @dataclass(frozen=True)

@@ -10,8 +10,10 @@ transform 로직은 core/transforms.py에서 import하여 재사용한다.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import copy
+import re
 import time
 from collections.abc import Mapping
 from typing import Any
@@ -36,6 +38,7 @@ from openai_compatible_bridge.core.provider_adapter import (
 from openai_compatible_bridge.core.transforms import (
     _anthropic_usage,
     _append_anthropic_turn,
+    input_transformations_summary,
     _google_contents_and_system,
     _google_json_object,
     _google_response_result,
@@ -73,6 +76,80 @@ JETBRAINS_ANTHROPIC_PATH = "/v1/messages"
 JETBRAINS_GOOGLE_PATH_PREFIX = "/v1beta1/projects/jetbrains-grazie/locations/global/publishers/google/models/"
 
 GRAZIE_AGENT_HEADER = '{"name":"junie:cli","version":" "}'
+_logger = logging.getLogger(__name__)
+
+ANTHROPIC_THINKING_BINDING_CONTROLS_BETA = "thinking-binding-controls-2026-08-01"
+ANTHROPIC_PREFIX_MISMATCH_DROP_BLOCK = "drop_block"
+
+
+def _merge_anthropic_beta_values(*values: str | None) -> str:
+    merged: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        for beta in value.split(","):
+            beta = beta.strip()
+            key = beta.lower()
+            if beta and key not in seen:
+                seen.add(key)
+                merged.append(beta)
+    return ",".join(merged)
+
+
+# `disabled` turns thinking off (no signed blocks exist to rebind) and `between_tools`
+# does not take a binding policy; attaching `block_binding` to either is a 400 on
+# every host. Caller-supplied `block_binding` values always pass through untouched —
+# only the bridge's own injection is gated here.
+_ANTHROPIC_THINKING_NO_BINDING_TYPES = frozenset({"disabled", "between_tools"})
+
+
+def anthropic_thinking_with_prefix_drop(thinking: dict[str, Any]) -> dict[str, Any]:
+    """Return a thinking config that drops signed blocks after prefix rewrites.
+
+    The rewrite source is not specific to any client: context-management extensions
+    patch or hide earlier tool results as a matter of normal operation, and this
+    bridge's own legacy conversions also reorder or merge content, so preserved
+    thinking blocks can mismatch even without any client-side editing.
+    """
+    merged = copy.deepcopy(thinking)
+    if str(merged.get("type") or "").strip().lower() in _ANTHROPIC_THINKING_NO_BINDING_TYPES:
+        return merged
+    binding = merged.get("block_binding")
+    binding = copy.deepcopy(binding) if isinstance(binding, dict) else {}
+    binding.setdefault("prefix_mismatch_behavior", ANTHROPIC_PREFIX_MISMATCH_DROP_BLOCK)
+    merged["block_binding"] = binding
+    return merged
+
+
+def supports_anthropic_thinking_binding_controls(model_name: str | None) -> bool:
+    """Whether a Claude 5 preserved-thinking model is known to accept block_binding.
+
+    Mirrors the model-lineage census: strict prefix binding starts at Sonnet/Opus/Haiku
+    5.5 and Fable/Mythos 5.1, all upper-bounded below a future 6.x generation that has
+    to be re-verified. Bare major revisions (`claude-sonnet-5`) and date-stamped
+    snapshots (`claude-sonnet-5-20251001`) predate binding and are excluded.
+    """
+    raw = str(model_name or "").strip().lower()
+    if raw.startswith("jetbrains:"):
+        raw = raw[len("jetbrains:") :].strip()
+    base = raw.split("/")[-1].split(":")[-1].strip()
+    match = re.match(r"^claude-(sonnet|opus|haiku|fable|mythos)-(\d+)(?:-(\d+))?(?:-|$)", base)
+    if not match:
+        return False
+    family, major_text, minor_text = match.groups()
+    if int(major_text) != 5 or minor_text is None or len(minor_text) > 2:
+        return False
+    minor = int(minor_text)
+    if family in {"fable", "mythos"}:
+        return minor >= 1
+    return minor >= 5
+
+
+def anthropic_thinking_for_model(model_name: str | None, thinking: dict[str, Any]) -> dict[str, Any]:
+    if supports_anthropic_thinking_binding_controls(model_name):
+        return anthropic_thinking_with_prefix_drop(thinking)
+    return copy.deepcopy(thinking)
 
 
 def infer_jetbrains_protocol(model_name: str | None) -> str:
@@ -96,6 +173,8 @@ def _grazie_headers(
     *,
     auth_mode: str | None = None,
     grazie_agent: str | None = None,
+    anthropic_beta: str | None = None,
+    model_name: str | None = None,
 ) -> dict[str, str]:
     """Grazie Gateway 라우팅 헤더를 생성한다."""
     effective_auth_mode = (auth_mode or os.getenv("JETBRAINS_AI_AUTH_MODE") or "bearer").strip().lower()
@@ -123,6 +202,14 @@ def _grazie_headers(
         headers["X-Free-Google-Api"] = "true"
     if llm_model == "anthropic":
         headers["anthropic-version"] = "2023-06-01"
+        # The binding-controls beta is attached only for models known to accept it;
+        # other Anthropic rows get just the caller's own beta values, if any.
+        beta = _merge_anthropic_beta_values(
+            ANTHROPIC_THINKING_BINDING_CONTROLS_BETA if supports_anthropic_thinking_binding_controls(model_name) else None,
+            anthropic_beta,
+        )
+        if beta:
+            headers["anthropic-beta"] = beta
     return headers
 
 
@@ -380,7 +467,13 @@ class JetBrainsChatClient:
             JETBRAINS_GOOGLE_PROTOCOL: "google",
         }.get(protocol, "openai")
 
-    def _headers(self, protocol: str, *, resolved_config: dict[str, Any] | None = None) -> dict[str, str]:
+    def _headers(
+        self,
+        protocol: str,
+        *,
+        resolved_config: dict[str, Any] | None = None,
+        model: str | None = None,
+    ) -> dict[str, str]:
         cfg = resolved_config if resolved_config is not None else (self._active_resolved_config or {})
         effective_token = (cfg.get("api_key") or self.token or "").strip()
         if not effective_token:
@@ -394,6 +487,7 @@ class JetBrainsChatClient:
             effective_token,
             auth_mode=cfg.get("auth_mode") or self.auth_mode,
             grazie_agent=cfg.get("grazie_agent") or self.grazie_agent,
+            model_name=model or cfg.get("provider_model"),
         )
 
     async def _request_token(self) -> str:
@@ -528,7 +622,7 @@ class JetBrainsChatClient:
                         text = _extract_message_text(content)
                         if text:
                             blocks.append({"type": "text", "text": text})
-                    for tc in tool_calls:
+                    for tc in tool_calls or []:
                         fn = tc.get("function", {}) if isinstance(tc, dict) else {}
                         raw_args = fn.get("arguments", "{}")
                         if isinstance(raw_args, str):
@@ -587,7 +681,12 @@ class JetBrainsChatClient:
             body["stop_sequences"] = [stop] if isinstance(stop, str) else list(stop)
         if reasoning_effort is not None:
             body["output_config"] = {"effort": reasoning_effort}
-            body["thinking"] = {"type": "adaptive"}
+        # Preserved-thinking Claude lines are adaptive by nature: an omitted `thinking`
+        # already runs adaptively on them (5.6 cannot turn thinking off at all), so
+        # making the default explicit does not change behavior — it only attaches the
+        # binding policy that keeps rewritten prefixes from failing the request.
+        if reasoning_effort is not None or supports_anthropic_thinking_binding_controls(model):
+            body["thinking"] = anthropic_thinking_for_model(model, {"type": "adaptive"})
         if tools is not None:
             grazie_tools: list[dict[str, Any]] = []
             for t in tools:
@@ -752,7 +851,7 @@ class JetBrainsChatClient:
         effective_headers_config = dict(resolved_config or {})
         if not (effective_headers_config.get("api_key") or self.token or "").strip():
             effective_headers_config["api_key"] = await self._request_token()
-        headers = self._headers(protocol, resolved_config=effective_headers_config)
+        headers = self._headers(protocol, resolved_config=effective_headers_config, model=native_model)
         body = self._build_request_body(
             protocol=protocol,
             model=native_model,
@@ -821,16 +920,14 @@ class JetBrainsChatClient:
                                 "arguments": json.dumps(block.get("input", {})),
                             },
                         })
-            usage = payload.get("usage", {})
+            transformations = input_transformations_summary(payload)
+            if transformations is not None:
+                _logger.info("jetbrains anthropic response reports input_transformations: %s (model=%s)", transformations, native_model)
             return {
                 "text": "".join(text_parts) or None,
                 "tool_calls": tool_calls,
                 "finish_reason": "tool_calls" if tool_calls else (_map_finish_reason(payload.get("stop_reason")) or "stop"),
-                "usage": {
-                    "prompt_tokens": int(usage.get("input_tokens", 0) or 0),
-                    "completion_tokens": int(usage.get("output_tokens", 0) or 0),
-                    "total_tokens": int(usage.get("input_tokens", 0) or 0) + int(usage.get("output_tokens", 0) or 0),
-                },
+                "usage": _anthropic_usage(payload),
                 **({"thinking_blocks": thinking_blocks} if thinking_blocks else {}),
             }
         else:

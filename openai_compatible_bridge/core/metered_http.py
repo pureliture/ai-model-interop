@@ -91,6 +91,8 @@ class _StreamUsage:
         self.provider = provider
         self._usage: NormalizedUsage | None = None
         self._input_tokens: int | None = None
+        self._cache_read_tokens: int | None = None
+        self._cache_creation_tokens: int | None = None
         self._data: list[str] = []
         self.buffered_bytes = 0
         self.invalid = False
@@ -172,10 +174,18 @@ class _StreamUsage:
         if event_type == "message_start":
             usage = _object(_object(payload.get("message")).get("usage"))
             self._input_tokens = _count(usage.get("input_tokens"))
+            # Anthropic reports cache reads/writes only in message_start; they must
+            # survive into the message_delta merge or the input total loses them.
+            self._cache_read_tokens = _count(usage.get("cache_read_input_tokens"))
+            self._cache_creation_tokens = _count(usage.get("cache_creation_input_tokens"))
             self._usage = None
         elif event_type == "message_delta":
             usage = _object(payload.get("usage"))
             merged = {"input_tokens": self._input_tokens, **usage}
+            if "cache_read_input_tokens" not in merged and self._cache_read_tokens is not None:
+                merged["cache_read_input_tokens"] = self._cache_read_tokens
+            if "cache_creation_input_tokens" not in merged and self._cache_creation_tokens is not None:
+                merged["cache_creation_input_tokens"] = self._cache_creation_tokens
             self._usage = _observe_usage(self.provider, {"usage": merged}, self.endpoint)
         elif event_type == "response.completed":
             self._usage = _observe_usage(self.provider, payload, self.endpoint)
