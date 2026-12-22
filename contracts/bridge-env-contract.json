@@ -11,6 +11,7 @@
     "VERTEX_AUTO_TRUNCATE": {"type": "boolean"},
     "BRIDGE_API_KEY": {"type": "secret"},
     "BRIDGE_CONSUMER_KEYS_JSON": {"type": "secret"},
+    "BRIDGE_CORS_ALLOW_ORIGINS": {"type": "string"},
     "STREAM_INCLUDE_USAGE_DEFAULT": {"type": "boolean"},
     "TOKEN_REFRESH_SKEW_SECONDS": {"type": "integer", "min": 0, "max": 999999},
     "MAX_CONCURRENCY": {"type": "integer", "min": 1, "max": 9999999999},

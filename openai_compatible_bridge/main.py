@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import fnmatch
+import hmac
 import json
 import logging
 import os
@@ -162,6 +163,39 @@ def _bridge_consumer_keys() -> dict[str, str]:
     if BRIDGE_CONSUMER_KEYS is not None:
         return BRIDGE_CONSUMER_KEYS
     return _parse_bridge_consumer_keys_json(os.getenv("BRIDGE_CONSUMER_KEYS_JSON", ""))
+
+
+_CORS_ALLOW_HEADERS = [
+    "Authorization",
+    "Content-Type",
+    "x-api-key",
+    "X-Consumer-Id",
+    "anthropic-version",
+    "anthropic-beta",
+    "X-Vertex-Task-Type",
+    "X-Vertex-Title",
+]
+
+
+def _cors_allow_origins() -> list[str]:
+    origins = []
+    for origin in os.getenv("BRIDGE_CORS_ALLOW_ORIGINS", "").split(","):
+        origin = origin.strip()
+        if not origin:
+            continue
+        if origin == "*":
+            logging.getLogger("openai_compatible_bridge").warning(
+                "Ignoring wildcard in BRIDGE_CORS_ALLOW_ORIGINS."
+            )
+            continue
+        origins.append(origin)
+    return origins
+
+
+if not BRIDGE_API_KEY and not _bridge_consumer_keys():
+    logging.getLogger("openai_compatible_bridge").warning(
+        "Client authentication is disabled; keep the gateway on a loopback or private network."
+    )
 
 
 _COMPAT_MODEL_IDS: set[str] = set()
@@ -671,13 +705,38 @@ def _bearer_credential(authorization: str | None) -> str | None:
     return None
 
 
+def _consumer_for_credential(credential: str | None) -> str | None:
+    if credential is None:
+        return None
+    candidate = credential.encode("utf-8")
+    matched_consumer = None
+    for consumer_key, consumer in _bridge_consumer_keys().items():
+        if hmac.compare_digest(candidate, consumer_key.encode("utf-8")):
+            matched_consumer = consumer
+    return matched_consumer
+
+
 def _wrapper_credential_valid(credential: str | None) -> bool:
     consumer_keys = _bridge_consumer_keys()
-    if BRIDGE_API_KEY and credential == BRIDGE_API_KEY:
+    if BRIDGE_API_KEY and credential is not None and hmac.compare_digest(
+        credential.encode("utf-8"), BRIDGE_API_KEY.encode("utf-8")
+    ):
         return True
-    if credential is not None and credential in consumer_keys:
+    if _consumer_for_credential(credential) is not None:
         return True
     return not BRIDGE_API_KEY and not consumer_keys
+
+
+async def _browser_origin_dispatch(request: Request, call_next):
+    origin = request.headers.get("origin")
+    if origin is not None and origin not in _cors_allow_origins():
+        return openai_error_response(
+            message="Cross-origin browser requests are not allowed.",
+            status_code=403,
+            error_type="permission_error",
+            code="origin_not_allowed",
+        )
+    return await call_next(request)
 
 
 def _request_key_consumer(request: Request) -> str | None:
@@ -686,7 +745,7 @@ def _request_key_consumer(request: Request) -> str | None:
         credential = request.headers.get("x-api-key")
     if credential is None:
         return None
-    return _bridge_consumer_keys().get(credential)
+    return _consumer_for_credential(credential)
 
 
 def _invalid_consumer_id_response(*, param: str = "X-Consumer-Id") -> JSONResponse:
@@ -1117,7 +1176,9 @@ def _authorize_cost_admin(request: Request, authorization: str | None) -> JSONRe
             error_type="authentication_error",
             code="missing_admin_api_key",
         )
-    if authorization != f"Bearer {config.admin_api_key}":
+    if not hmac.compare_digest(
+        authorization.encode("utf-8"), f"Bearer {config.admin_api_key}".encode("utf-8")
+    ):
         return openai_error_response(
             message="Invalid cost admin API key.",
             status_code=403,
@@ -1155,12 +1216,16 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="AI Model Interop", version="0.1.0", lifespan=lifespan)
 app.router.redirect_slashes = False
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+_module_cors_allow_origins = _cors_allow_origins()
+if _module_cors_allow_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_module_cors_allow_origins,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=_CORS_ALLOW_HEADERS,
+        allow_credentials=False,
+    )
+app.add_middleware(BaseHTTPMiddleware, dispatch=_browser_origin_dispatch)
 
 
 @app.exception_handler(RequestValidationError)
@@ -4683,14 +4748,18 @@ def create_app(
     bridge_app.router.redirect_slashes = False
     from .embedding_limits import EmbeddingRequestLimits
     bridge_app.add_middleware(EmbeddingRequestLimits, state=bridge_app.state)
-    bridge_app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    cors_allow_origins = _cors_allow_origins()
+    if cors_allow_origins:
+        bridge_app.add_middleware(
+            CORSMiddleware,
+            allow_origins=cors_allow_origins,
+            allow_methods=["GET", "POST", "OPTIONS"],
+            allow_headers=_CORS_ALLOW_HEADERS,
+            allow_credentials=False,
+        )
     bridge_app.add_middleware(BaseHTTPMiddleware, dispatch=_registry_hot_reload_dispatch)
     bridge_app.add_middleware(BaseHTTPMiddleware, dispatch=_consumer_id_dispatch)
+    bridge_app.add_middleware(BaseHTTPMiddleware, dispatch=_browser_origin_dispatch)
     bridge_app.add_exception_handler(RequestValidationError, validation_exception_handler)
     for route in _ROUTE_SOURCE_APP.router.routes:
         if isinstance(route, APIRoute):
