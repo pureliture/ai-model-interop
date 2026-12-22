@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 from collections.abc import AsyncIterator, Mapping
 from contextlib import suppress
 from typing import Any
@@ -34,6 +35,7 @@ from openai_compatible_bridge.core.provider_adapter import parse_protocol_usage
 from openai_compatible_bridge.core.transforms import (
     _anthropic_usage,
     _google_json_object,
+    input_transformations_summary,
     _google_response_result,
     _google_usage,
     _map_finish_reason,
@@ -64,6 +66,8 @@ from openai_compatible_bridge.providers.jetbrains import (
     infer_jetbrains_protocol,
 )
 from openai_compatible_bridge.providers.vertex import VertexAPIError, _coerce_openai_usage
+
+_logger = logging.getLogger(__name__)
 
 _NATIVE_PROVIDER = "jetbrains"
 _XAI_TRANSPORT_TARGET = "xai_responses"
@@ -293,16 +297,13 @@ def _normalize_anthropic_payload(payload: Any) -> dict[str, Any]:
                     "arguments": json.dumps(block.get("input", {}), ensure_ascii=False),
                 },
             })
-    usage = payload.get("usage", {}) if isinstance(payload.get("usage"), dict) else {}
     result: dict[str, Any] = {
         "text": "".join(text_parts) or None,
         "tool_calls": tool_calls,
         "finish_reason": "tool_calls" if tool_calls else (_map_finish_reason(payload.get("stop_reason")) or "stop"),
-        "usage": {
-            "prompt_tokens": int(usage.get("input_tokens", 0) or 0),
-            "completion_tokens": int(usage.get("output_tokens", 0) or 0),
-            "total_tokens": int(usage.get("input_tokens", 0) or 0) + int(usage.get("output_tokens", 0) or 0),
-        },
+        # Same shared normalization as the stream path: Anthropic cache counters
+        # sum into prompt_tokens and surface as prompt_tokens_details.cached_tokens.
+        "usage": _anthropic_usage(payload),
     }
     if thinking_blocks:
         result["thinking_blocks"] = thinking_blocks
@@ -665,6 +666,11 @@ class _JetBrainsStreamNormalizer:
         normalized_usage = None
         if event_type == "message_start":
             message = event.get("message", {}) or {}
+            transformations = input_transformations_summary(message)
+            if transformations is not None:
+                _logger.info(
+                    "jetbrains anthropic stream reports input_transformations: %s", transformations
+                )
             usage = message.get("usage", {}) or {}
             self.anthropic_input_usage = {
                 key: usage[key]

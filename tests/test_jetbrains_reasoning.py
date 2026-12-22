@@ -7,7 +7,12 @@ from typing import Any
 import httpx
 import pytest
 
-from openai_compatible_bridge.providers.jetbrains import JetBrainsChatClient
+from openai_compatible_bridge.providers.jetbrains import (
+    JetBrainsChatClient,
+    _grazie_headers,
+    anthropic_thinking_with_prefix_drop,
+    supports_anthropic_thinking_binding_controls,
+)
 from openai_compatible_bridge.providers.vertex import VertexAPIError
 
 
@@ -103,16 +108,67 @@ def test_anthropic_reasoning_body_includes_effort_and_thinking_blocks():
     ]
     body = JetBrainsChatClient._build_request_body(
         JetBrainsChatClient(base_url="https://example.test", token="synthetic"),
-        protocol="anthropic_messages", model="claude-test", messages=messages,
+        protocol="anthropic_messages", model="claude-sonnet-5-6", messages=messages,
         max_tokens=4096, temperature=None, top_p=None, stop=None,
         response_format=None, reasoning_effort="high", tools=[TOOL], stream=False,
     )
     assert body["output_config"] == {"effort": "high"}
-    assert body["thinking"] == {"type": "adaptive"}
+    assert body["thinking"] == {
+        "type": "adaptive",
+        "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+    }
     assert body["messages"][0]["content"][0] == {
         "type": "thinking", "thinking": "", "signature": "SIG",
     }
     assert body["messages"][0]["content"][1]["type"] == "tool_use"
+
+
+@pytest.mark.parametrize("model,expected", [
+    ("claude-sonnet-5-6", True),
+    ("jetbrains:claude-sonnet-5-5", True),
+    ("claude-opus-5-6", True),
+    ("claude-haiku-5-5", True),
+    ("claude-fable-5-1", True),
+    ("claude-sonnet-5", False),
+    ("claude-opus-5", False),
+    ("claude-sonnet-5-20251001", False),
+    ("claude-sonnet-4-5", False),
+    ("claude-opus-5-1", False),
+    ("claude-haiku-4-5", False),
+    ("claude-sonnet-6-0", False),
+    ("claude-wave1b-test", False),
+])
+def test_thinking_binding_controls_support_matrix(model, expected):
+    assert supports_anthropic_thinking_binding_controls(model) is expected
+
+
+def test_thinking_prefix_drop_preserves_explicit_behavior_without_mutating_input():
+    thinking = {
+        "type": "adaptive",
+        "block_binding": {"prefix_mismatch_behavior": "error", "other": True},
+    }
+    merged = anthropic_thinking_with_prefix_drop(thinking)
+    assert merged == {
+        "type": "adaptive",
+        "block_binding": {"prefix_mismatch_behavior": "error", "other": True},
+    }
+    assert thinking == {
+        "type": "adaptive",
+        "block_binding": {"prefix_mismatch_behavior": "error", "other": True},
+    }
+
+
+def test_grazie_anthropic_headers_include_and_merge_binding_controls_beta():
+    headers = _grazie_headers(
+        "anthropic",
+        "synthetic-token",
+        anthropic_beta="custom-beta-1, thinking-binding-controls-2026-08-01, custom-beta-2",
+        model_name="claude-sonnet-5-6",
+    )
+    assert headers["anthropic-beta"] == (
+        "thinking-binding-controls-2026-08-01,custom-beta-1,custom-beta-2"
+    )
+    assert headers["anthropic-version"] == "2023-06-01"
 
 
 def test_google_reasoning_body_includes_level_and_signature():

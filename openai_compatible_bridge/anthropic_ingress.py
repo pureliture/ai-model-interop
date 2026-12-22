@@ -558,6 +558,31 @@ def parse_anthropic_chat_params(payload: Any) -> dict[str, Any]:
     }
 
 
+def _backconverted_anthropic_usage(usage: dict[str, Any]) -> dict[str, int]:
+    """Rebuild Anthropic-shaped usage from the bridge's normalized internal usage.
+
+    Internally `prompt_tokens` is the total input (uncached + cache read + cache
+    creation); the Anthropic schema expects `input_tokens` to be the uncached
+    remainder with cache counters separate, so the native counters — when the
+    upstream reported them — are subtracted back out and re-emitted.
+    """
+    prompt = int(usage.get("prompt_tokens", 0) or 0)
+    output = int(usage.get("completion_tokens", 0) or 0)
+    cache_read = usage.get("cache_read_input_tokens")
+    cache_creation = usage.get("cache_creation_input_tokens")
+    read_valid = cache_read if isinstance(cache_read, int) and not isinstance(cache_read, bool) and cache_read >= 0 else None
+    creation_valid = cache_creation if isinstance(cache_creation, int) and not isinstance(cache_creation, bool) and cache_creation >= 0 else None
+    result: dict[str, int] = {
+        "input_tokens": max(0, prompt - (read_valid or 0) - (creation_valid or 0)),
+        "output_tokens": output,
+    }
+    if read_valid is not None:
+        result["cache_read_input_tokens"] = read_valid
+    if creation_valid is not None:
+        result["cache_creation_input_tokens"] = creation_valid
+    return result
+
+
 def openai_result_to_anthropic(
     result: dict[str, Any], *, model: str, message_id: str,
 ) -> dict[str, Any]:
@@ -603,10 +628,7 @@ def openai_result_to_anthropic(
         "content": content,
         "stop_reason": stop_reason,
         "stop_sequence": None,
-        "usage": {
-            "input_tokens": int(usage.get("prompt_tokens", 0) or 0),
-            "output_tokens": int(usage.get("completion_tokens", 0) or 0),
-        },
+        "usage": _backconverted_anthropic_usage(usage),
     }
     if stop_reason == "refusal":
         response["stop_details"] = {"type": "refusal"}
@@ -766,11 +788,12 @@ class AnthropicStreamState:
         else:
             stop_reason = "end_turn"
         if isinstance(self.usage, dict):
-            input_tokens = int(self.usage.get("prompt_tokens", 0) or 0)
-            output_tokens = int(self.usage.get("completion_tokens", 0) or 0)
+            usage_obj = _backconverted_anthropic_usage(self.usage)
         else:
-            input_tokens = prompt_tokens
-            output_tokens = max(0, (len(completion_text) + 3) // 4) if completion_text else 0
+            usage_obj = {
+                "input_tokens": prompt_tokens,
+                "output_tokens": max(0, (len(completion_text) + 3) // 4) if completion_text else 0,
+            }
         delta: dict[str, Any] = {"stop_reason": stop_reason, "stop_sequence": None}
         if stop_reason == "refusal":
             delta["stop_details"] = {"type": "refusal"}
@@ -779,7 +802,7 @@ class AnthropicStreamState:
                 {
                     "type": "message_delta",
                     "delta": delta,
-                    "usage": {"input_tokens": input_tokens, "output_tokens": output_tokens},
+                    "usage": usage_obj,
                 }
             )
         )

@@ -164,8 +164,33 @@ def parse_protocol_usage(payload: Any, endpoint: str) -> NormalizedUsage | None:
     if "prompt_tokens" in usage or "completion_tokens" in usage:
         return _chat_usage(usage, "prompt_tokens", "completion_tokens")
     if "input_tokens" in usage or "output_tokens" in usage:
-        return _chat_usage(usage, "input_tokens", "output_tokens")
+        return _input_output_usage(usage)
     return None
+
+
+def _input_output_usage(usage: dict[str, Any]) -> NormalizedUsage | None:
+    """Normalize an ``input_tokens``/``output_tokens`` usage object for accounting.
+
+    Anthropic reports ``input_tokens`` as the *uncached* remainder and exposes cache
+    reads/writes in separate counters; when those Anthropic-specific keys are
+    explicitly present the total input is ``input + cache_creation + cache_read``.
+    OpenAI/Responses shapes use the same input/output key names but already include
+    cached tokens in ``input_tokens`` — keyed off the Anthropic-only counter names
+    alone, so those payloads are never double-counted.
+    """
+    result = _chat_usage(usage, "input_tokens", "output_tokens")
+    if result is None:
+        return None
+    cache_read = _count(usage.get("cache_read_input_tokens")) or 0
+    cache_creation = _count(usage.get("cache_creation_input_tokens")) or 0
+    extra = cache_read + cache_creation
+    if extra == 0:
+        return result
+    return NormalizedUsage(
+        prompt_tokens=result.prompt_tokens + extra,
+        completion_tokens=result.completion_tokens,
+        total_tokens=result.total_tokens + extra,
+    )
 
 
 def parse_openai_compat_usage(payload: Any, endpoint: str) -> NormalizedUsage | None:

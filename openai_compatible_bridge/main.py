@@ -21,6 +21,7 @@ import re
 import httpx
 import time
 import uuid
+from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from functools import lru_cache
 from typing import Any, AsyncGenerator, Literal
@@ -82,10 +83,13 @@ from openai_compatible_bridge.providers.jetbrains import (
     JETBRAINS_ANTHROPIC_PROTOCOL,
     JETBRAINS_OPENAI_PROTOCOL,
     JetBrainsChatClient,
+    anthropic_thinking_for_model,
     infer_jetbrains_protocol,
+    supports_anthropic_thinking_binding_controls,
     validate_jetbrains_parameters,
     validate_jetbrains_messages,
 )
+from openai_compatible_bridge.junie_discovery import _NATIVE as _NATIVE_MODEL_ID
 from openai_compatible_bridge.junie_discovery import discovery_from_env
 from openai_compatible_bridge.providers.ollama import OllamaChatClient
 from openai_compatible_bridge.providers.openai_compatible import (
@@ -1131,6 +1135,7 @@ async def lifespan(app: FastAPI):
     app.state.vertex_rerank_client = VertexRerankClient()
     app.state.jetbrains_chat_client = JetBrainsChatClient()
     app.state.conversation_state = get_default_conversation_state_cache()
+    app.state.observed_jetbrains_models = {}
     app.state.cost_accounting = build_async_cost_accounting(os.environ)
     _install_cost_clients(app)
     try:
@@ -1315,11 +1320,20 @@ def _discovered_jetbrains_model_object(model_id: str, cfg: dict[str, Any]) -> di
         # `metadata.display_name`; this keeps JetBrains' "Claude Sonnet 5.5"
         # spelling instead of the hyphenated native id.
         obj["metadata"] = {"display_name": display_name.strip()}
-    image_support = cfg.get("image") is True or model_id in _jetbrains_image_models()
+    protocol = cfg.get("protocol") or infer_jetbrains_protocol(cfg.get("provider_model") or model_id)
+    # Precedence: the env allowlist is the user's deliberate override; an explicit
+    # `image: false` from the JAR metadata probe is authoritative evidence and must
+    # not be overwritten by the anthropic protocol inference, which is only a guess
+    # for models whose metadata is silent.
+    if cfg.get("image") is True or model_id in _jetbrains_image_models():
+        image_support = True
+    elif cfg.get("image") is False:
+        image_support = False
+    else:
+        image_support = protocol == JETBRAINS_ANTHROPIC_PROTOCOL
     if image_support:
         obj["input"] = ["text", "image"]
         obj["capabilities"] = {"images": True, "streaming": True}
-    protocol = cfg.get("protocol")
     supported = {
         "openai_responses": {"none", "minimal", "low", "medium", "high", "xhigh", "max"},
         "xai_responses": {"low", "medium", "high", "xhigh"},
@@ -1334,6 +1348,396 @@ def _discovered_jetbrains_model_object(model_id: str, cfg: dict[str, Any]) -> di
         if levels:
             obj["supported_reasoning_levels"] = [{"effort": level} for level in levels]
     return obj
+
+
+_OBSERVED_JETBRAINS_MODELS_CAP = 128
+
+
+def _jetbrains_family_key(model_id: str) -> tuple[str, ...]:
+    """Family/generation identity of a model id: leading `-` tokens up to and
+    including the first numeric generation token.
+
+    `claude-sonnet-5-6` and `claude-sonnet-5-5` share the key `(claude, sonnet, 5)`
+    while `gpt-6mini` (`(gpt, 6mini)`) and `gpt-6` (`(gpt, 6)`) do not — tokenized
+    matching never treats one as a prefix of the other, and a generation jump
+    (`claude-sonnet-6-*` vs `5-*`) keys differently because limits can change
+    across generations.
+    """
+    key: list[str] = []
+    for token in str(model_id).split("-"):
+        key.append(token)
+        if re.fullmatch(r"\d+(?:\.\d+)?", token):
+            break
+    return tuple(key)
+
+
+def _inherit_jetbrains_limits(native: str, rows: Mapping[str, dict[str, Any]]) -> dict[str, int]:
+    """Token limits borrowed from a discovered sibling of the same family key.
+
+    Grazie serves uniform limits within a model family and generation (every
+    advertised `claude-sonnet-5-*` row is 1M context / 128K output today), so a
+    same-generation discovered relative is a better estimate than silence for a
+    model Junie has not advertised yet. Donors must share the exact family key —
+    `gemini-9-ultra` never inherits from `gemini-3.1-pro-preview`, and
+    `claude-haiku-*` rows (64K output) never donate to sonnet. Among several
+    same-key donors the most specific id wins, ties broken lexicographically, so
+    the choice is deterministic regardless of row ordering.
+    """
+    key = _jetbrains_family_key(native)
+    candidates: list[tuple[str, dict[str, int]]] = []
+    for row_id in rows:
+        cfg = rows[row_id]
+        donor = str(cfg.get("provider_model") or "")
+        if not donor or _jetbrains_family_key(donor) != key:
+            continue
+        inherited: dict[str, int] = {}
+        for field in ("context_length", "max_tokens"):
+            value = cfg.get(field)
+            if type(value) is int and value > 0:
+                inherited[field] = value
+        if inherited:
+            candidates.append((donor, inherited))
+    if not candidates:
+        return {}
+    candidates.sort(key=lambda candidate: (-len(candidate[0].split("-")), candidate[0]))
+    return candidates[0][1]
+
+
+def _dynamic_jetbrains_fallback_cfg(native: str, rows: Mapping[str, dict[str, Any]]) -> dict[str, Any]:
+    cfg: dict[str, Any] = {"provider": "jetbrains", "kind": "chat", "provider_model": native}
+    cfg.update(_inherit_jetbrains_limits(native, rows))
+    return cfg
+
+
+def _dynamic_jetbrains_native_id(model: Any) -> str | None:
+    """Canonical native id for a dynamic `jetbrains:*` model, or None when invalid.
+
+    Shared by observation, list merge, and retrieve so the three never disagree.
+    Outer whitespace is a strict reject rather than a strip: trimming would make
+    `jetbrains:%20foo%20` retrieve-like ids canonicalize onto a real model while
+    the literal request id stays distinct, and `.`/`..` path segments are rejected
+    exactly like the Junie discovery parser rejects them.
+    """
+    if not isinstance(model, str) or not model.startswith(JETBRAINS_DYNAMIC_MODEL_PREFIX):
+        return None
+    native = model[len(JETBRAINS_DYNAMIC_MODEL_PREFIX):]
+    if not native or native != native.strip():
+        return None
+    if not _NATIVE_MODEL_ID.fullmatch(native):
+        return None
+    if any(part in {".", ".."} for part in native.split("/")):
+        return None
+    return native
+
+
+def _observe_dynamic_jetbrains_model(state: Any, model: Any) -> None:
+    """Remember a dynamically-routed `jetbrains:*` model so /v1/models can advertise it.
+
+    Junie discovery lags the Grazie catalog whenever JetBrains ships a model
+    before the local Junie build lists it; the bridge accepts those ids for
+    traffic but discovery-only clients never see them. Rows first seen in
+    traffic are advertised with sibling-inherited limits until the JAR catches
+    up (discovery and static registry rows always win at merge time). This is
+    in-memory only: a restart simply re-learns from the next request.
+
+    Insertion order is the eviction order: re-observing a live model moves it
+    to the most-recent end (LRU-on-hit), and the oldest entry is evicted once
+    the cap is reached. Never observe before the upstream has accepted the
+    model — use `_deferred_jetbrains_model_observation` so typo'd ids that the
+    upstream rejects with a 404 cannot pollute the advertised list.
+    """
+    native = _dynamic_jetbrains_native_id(model)
+    if native is None:
+        return
+    key = f"{JETBRAINS_DYNAMIC_MODEL_PREFIX}{native}"
+    observed = getattr(state, "observed_jetbrains_models", None)
+    if observed is None:
+        observed = {}
+        state.observed_jetbrains_models = observed
+    if key in observed:
+        del observed[key]
+    while len(observed) >= _OBSERVED_JETBRAINS_MODELS_CAP:
+        observed.pop(next(iter(observed)), None)
+    observed[key] = None
+
+
+def _sse_event_fields(event_text: Any) -> tuple[str | None, dict[str, Any] | None]:
+    """Parse one complete SSE event into (event name, JSON data payload).
+
+    Either side may be absent: the `event:` line is optional in these protocols,
+    and the data may be missing, `[DONE]`, or non-JSON. Both are returned so an
+    `event: error` frame rejects no matter how shapeless its data payload is.
+    """
+    if isinstance(event_text, bytes):
+        try:
+            event_text = event_text.decode("utf-8")
+        except UnicodeDecodeError:
+            return None, None
+    if not isinstance(event_text, str):
+        return None, None
+    event_name: str | None = None
+    payload: dict[str, Any] | None = None
+    for line in event_text.splitlines():
+        if line.startswith("event:"):
+            event_name = line[len("event:"):].strip() or None
+        elif line.startswith("data:"):
+            data = line[len("data:"):].strip()
+            if not data or data == "[DONE]":
+                continue
+            try:
+                parsed = json.loads(data)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(parsed, dict):
+                payload = parsed
+    return event_name, payload
+
+
+def _sse_event_data_payload(event_text: Any) -> dict[str, Any] | None:
+    """Parse the JSON data payload of one complete SSE event, or None when absent."""
+    _name, payload = _sse_event_fields(event_text)
+    return payload
+
+
+_SSE_ERROR_EVENT_NAMES = frozenset({"error", "response.failed", "response.error"})
+
+_ANTHROPIC_VALID_STREAM_EVENTS = frozenset({
+    "message_start", "content_block_start", "content_block_delta",
+    "content_block_stop", "message_delta", "message_stop",
+})
+# LiteLLM's Messages-to-completion transformation fabricates `message_start` when the
+# stream opens — before any upstream byte — so only content-bearing events count there.
+_ANTHROPIC_TRANSFORMED_CONTENT_EVENTS = frozenset({
+    "content_block_start", "content_block_delta", "content_block_stop",
+    "message_delta", "message_stop",
+})
+_RESPONSES_VALID_STREAM_EVENTS = frozenset({
+    "response.created", "response.in_progress", "response.output_item.added",
+    "response.content_part.added", "response.output_text.delta", "response.output_text.done",
+    "response.completed", "response.incomplete",
+})
+
+
+def _stream_observation_verdict(payload: Any, protocol: str, *, event_name: str | None = None) -> bool | None:
+    """Tri-state verdict for dynamic-model observation on native upstream streams.
+
+    True — a clearly valid protocol event (explicit per-protocol allowlist, no
+    error indicators): the upstream accepted the model and started serving.
+    False — a semantic error: an error-named SSE event (`event: error` /
+    `response.failed` / `response.error`) no matter how shapeless its data, or an
+    error type/key/failed status in the payload itself. None — inconclusive
+    (unknown type, empty or unparseable payload, keep-alive `ping`, synthetic
+    `message_start` on transformed streams): keep evaluating later events. There
+    is deliberately no catch-all accept — anything unrecognized stays inconclusive.
+    """
+    if event_name in _SSE_ERROR_EVENT_NAMES:
+        return False
+    if not isinstance(payload, dict) or not payload:
+        return None
+    if payload.get("type") == "error" or bool(payload.get("error")):
+        return False
+    event_type = payload.get("type")
+    if event_type in {"response.failed", "response.error"}:
+        return False
+    response = payload.get("response")
+    if isinstance(response, dict) and response.get("status") in {"failed", "cancelled"}:
+        return False
+    if payload.get("status") in {"failed", "cancelled", "error"}:
+        return False
+    if protocol == "anthropic_messages":
+        return True if event_type in _ANTHROPIC_VALID_STREAM_EVENTS else None
+    if protocol == "anthropic_messages_transformed":
+        return True if event_type in _ANTHROPIC_TRANSFORMED_CONTENT_EVENTS else None
+    return True if event_type in _RESPONSES_VALID_STREAM_EVENTS else None
+
+
+class _StreamObservationGate:
+    """Decides a deferred dynamic-model observation from the upstream event stream.
+
+    Raw byte chunks pass through to the client untouched and unbuffered; the gate
+    only mirrors them into a small parse buffer so the verdict waits for the first
+    *complete* SSE event instead of firing on the first byte chunk — upstream
+    semantic rejections arrive as HTTP 200 streams whose first event is an error,
+    and those must never observe the model. Evaluation continues across events
+    until the first conclusive verdict.
+
+    Hardening notes:
+    - Line endings are normalized (`\r\n`/bare `\r` → `\n`) only inside this
+      parse copy — the bytes yielded to the client are never altered. Every CR
+      emits its newline immediately; when a chunk ends in CR and the next chunk
+      begins with LF, that leading LF is dropped as the second half of a split
+      CRLF pair, so nothing ever needs flushing at end of stream.
+    - The parse buffer is bounded (64 KiB). Overflow closes the gate undecided
+      (fail-closed: never commits) while passthrough continues unaffected.
+    - Transformed protocols (LiteLLM-fabricated event skeletons) additionally
+      require raw upstream provenance: a callable proving the real upstream
+      stream produced a valid non-error event before any commit.
+    """
+
+    PARSE_BUFFER_LIMIT = 64 * 1024
+
+    def __init__(
+        self,
+        commit: Callable[[], None] | None,
+        protocol: str,
+        *,
+        provenance_valid: Callable[[], bool] | None = None,
+    ) -> None:
+        self._commit = commit
+        self._protocol = protocol
+        self._provenance_valid = provenance_valid
+        self._decided = commit is None
+        self._buffer = bytearray()
+        self._crlf_pending_lf = False
+
+    def feed_payload(self, payload: Any) -> None:
+        if self._decided:
+            return
+        verdict = _stream_observation_verdict(payload, self._protocol)
+        if verdict is None:
+            return
+        if verdict:
+            if self._provenance_valid is not None and not self._provenance_valid():
+                # A genuine upstream-derived event is always preceded by the raw
+                # upstream bytes that produced it, so a positive verdict without
+                # provenance means a fabricated skeleton event — stay undecided.
+                return
+            self._decided = True
+            if self._commit is not None:
+                self._commit()
+            return
+        self._decided = True
+
+    def feed_sse_text(self, event_text: Any) -> None:
+        if self._decided:
+            return
+        event_name, payload = _sse_event_fields(event_text)
+        if event_name is None and payload is None:
+            return
+        verdict = _stream_observation_verdict(payload, self._protocol, event_name=event_name)
+        if verdict is None:
+            return
+        if verdict:
+            if self._provenance_valid is not None and not self._provenance_valid():
+                return
+            self._decided = True
+            if self._commit is not None:
+                self._commit()
+            return
+        self._decided = True
+
+    def feed_chunk(self, chunk: Any) -> None:
+        """Mirror one passthrough byte/str chunk; never delays or alters the yield."""
+        if self._decided:
+            return
+        if isinstance(chunk, str):
+            chunk = chunk.encode("utf-8")
+        if not isinstance(chunk, (bytes, bytearray)):
+            return
+        data = bytes(chunk)
+        # Normalize line endings for the parse copy only; the client receives the
+        # original bytes untouched. CRs normalize to LF immediately (correct for
+        # bare CR); if the previous chunk ended in CR and this one opens with LF,
+        # the pair was a split CRLF whose newline the CR already produced — so the
+        # leading LF is dropped rather than counted twice.
+        if self._crlf_pending_lf and data:
+            if data.startswith(b"\n"):
+                data = data[1:]
+            self._crlf_pending_lf = False
+        if data.endswith(b"\r"):
+            self._crlf_pending_lf = True
+        self._append_normalized(data)
+        self._drain_events()
+
+    def _append_normalized(self, data: bytes) -> None:
+        if self._decided or not data:
+            return
+        normalized = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        if len(self._buffer) + len(normalized) > self.PARSE_BUFFER_LIMIT:
+            # Fail-closed: a stream that never frames a complete event within the
+            # bound must not grow memory nor observe the model. Passthrough is
+            # unaffected because buffering here is only a mirror.
+            self._decided = True
+            self._buffer = bytearray()
+            return
+        self._buffer += normalized
+
+    def _drain_events(self) -> None:
+        while not self._decided:
+            boundary = self._buffer.find(b"\n\n")
+            if boundary < 0:
+                return
+            raw_event = bytes(self._buffer[:boundary])
+            del self._buffer[: boundary + 2]
+            self.feed_sse_text(raw_event)
+        if self._decided:
+            self._buffer = bytearray()
+
+
+def _litellm_upstream_provenance_valid(transport: Any) -> Callable[[], bool]:
+    """Provenance probe for LiteLLM-transformed streams: true only once the raw
+    upstream response stream has produced a valid non-error SSE event. Genuine
+    upstream-derived transformed events are always preceded by the upstream bytes
+    that caused them, so this never blocks a real stream — it only stops commits
+    on skeleton events fabricated over empty or error-only upstreams."""
+
+    def check() -> bool:
+        handler = getattr(transport, "handler", None)
+        provenance = getattr(handler, "upstream_provenance", None)
+        if provenance is None:
+            return False
+        return bool(provenance.saw_valid_event and not provenance.saw_error_event)
+
+    return check
+
+
+def _anthropic_message_payload_is_valid(payload: Any) -> bool:
+    """Positive acceptance for a non-stream Anthropic Messages result payload."""
+    return (
+        isinstance(payload, dict)
+        and payload.get("type") == "message"
+        and isinstance(payload.get("content"), list)
+        and not payload.get("error")
+    )
+
+
+def _responses_payload_is_valid(payload: Any) -> bool:
+    """Semantic-error rejection for a non-stream Responses result payload.
+
+    Negative filtering rather than a status allowlist: upstreams may omit
+    `status` or add newer terminal states, but a semantic rejection always
+    surfaces as an `error` type/key or a failed/cancelled status.
+    """
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("type") == "error" or payload.get("error"):
+        return False
+    if payload.get("status") in {"failed", "cancelled", "error"}:
+        return False
+    return True
+
+
+def _deferred_jetbrains_model_observation(state: Any, model: Any) -> Callable[[], None]:
+    """Return a commit closure recording a dynamic model once the upstream accepts it.
+
+    Routes build the closure where the model is resolved and invoke it only after
+    a successful upstream response (non-stream) or the first valid upstream event
+    (stream); anything else — a typo the upstream 404s, a malformed id — must never
+    reach `/v1/models`. The closure is idempotent and a no-op for non-dynamic or
+    invalid ids.
+    """
+    if _dynamic_jetbrains_native_id(model) is None:
+        return lambda: None
+    committed = False
+
+    def commit() -> None:
+        nonlocal committed
+        if committed:
+            return
+        committed = True
+        _observe_dynamic_jetbrains_model(state, model)
+
+    return commit
 
 
 def _model_in_list(model_id: str) -> bool:
@@ -1386,12 +1790,17 @@ async def list_models(request: Request, authorization: str | None = Header(defau
     discovery = request.app.state.junie_discovery
     discovered = await discovery.refresh()
     registered = current_allowed_models()
+    rows = [(_model_object(m) if m in registered else _discovered_jetbrains_model_object(m, discovered[m]))
+            for m in sorted(registered | discovered.keys()) if _model_in_list(m)]
+    observed = getattr(request.app.state, "observed_jetbrains_models", None) or {}
+    for m in sorted(observed):
+        if m in registered or m in discovered or not _model_in_list(m):
+            continue
+        native = _dynamic_jetbrains_native_id(m)
+        if native:
+            rows.append(_discovered_jetbrains_model_object(m, _dynamic_jetbrains_fallback_cfg(native, discovered)))
     return JSONResponse(
-        content={
-            "object": "list",
-            "data": [(_model_object(m) if m in registered else _discovered_jetbrains_model_object(m, discovered[m]))
-                     for m in sorted(registered | discovered.keys()) if _model_in_list(m)],
-        },
+        content={"object": "list", "data": rows},
         headers={"Cache-Control": "no-store", "X-Junie-Discovery-Status":
                  "disabled" if not discovery.enabled else "stale" if discovery.stale else "fresh"},
     )
@@ -1411,6 +1820,16 @@ async def retrieve_model(
     discovered = await request.app.state.junie_discovery.refresh() if model_id.startswith(JETBRAINS_DYNAMIC_MODEL_PREFIX) else {}
     if model_id not in current_allowed_models() and model_id in discovered:
         return _discovered_jetbrains_model_object(model_id, discovered[model_id])
+    # Dynamic rows are retrievable only once they are actually advertised in the
+    # list — i.e. after the upstream has accepted them at least once. Answering
+    # 200 for arbitrary well-formed ids would disagree with the list output and
+    # leak traversal-ish or typo'd ids as if they were real models.
+    if model_id not in current_allowed_models() and model_id.startswith(JETBRAINS_DYNAMIC_MODEL_PREFIX):
+        native = _dynamic_jetbrains_native_id(model_id)
+        observed = getattr(request.app.state, "observed_jetbrains_models", None) or {}
+        canonical = f"{JETBRAINS_DYNAMIC_MODEL_PREFIX}{native}" if native else None
+        if canonical and canonical in observed and _model_in_list(canonical):
+            return _discovered_jetbrains_model_object(canonical, _dynamic_jetbrains_fallback_cfg(native, discovered))
     if model_id not in current_allowed_models():
         return openai_error_response(
             message=f"The model '{model_id}' does not exist.",
@@ -1585,6 +2004,22 @@ class CostManagedStreamingResponse(StreamingResponse):
             self._cost_context.finalize_interrupted_stream("client_disconnect")
 
 
+_PROVIDER_NATIVE_USAGE_KEYS = frozenset({"cache_read_input_tokens", "cache_creation_input_tokens"})
+
+
+def _public_openai_usage(usage: Any) -> dict[str, Any]:
+    """Usage dict for public OpenAI-shaped responses.
+
+    The bridge's internal usage carries provider-native counters (Anthropic cache
+    read/creation) for accounting; those are not part of the OpenAI schema, whose
+    cache evidence belongs in `prompt_tokens_details.cached_tokens` — already
+    normalized upstream. Everything else (details objects included) passes through.
+    """
+    if not isinstance(usage, dict):
+        return {}
+    return {key: copy.deepcopy(value) for key, value in usage.items() if key not in _PROVIDER_NATIVE_USAGE_KEYS}
+
+
 def _chat_completions_stream(
     chat_client: VertexChatClient,
     payload: "OpenAIChatRequest",
@@ -1593,6 +2028,7 @@ def _chat_completions_stream(
     provider_model: str | None = None,
     resolved_config: dict[str, Any] | None = None,
     provider: str = "vertex",
+    observe_commit: Callable[[], None] | None = None,
 ) -> StreamingResponse:
     """stream=true 요청을 OpenAI 호환 SSE로 변환하는 StreamingResponse를 만든다."""
     completion_id = _new_chat_completion_id()
@@ -1615,6 +2051,7 @@ def _chat_completions_stream(
         first = True
         final_finish_reason: str | None = None
         accumulated_text_parts: list[str] = []
+        stream_usage_details: dict[str, Any] = {}
         try:
             async with ctx:
                 stream_kwargs = {
@@ -1646,6 +2083,8 @@ def _chat_completions_stream(
                         yield event
 
                 async for event in events():
+                    if not ctx.stream_saw_event and observe_commit is not None:
+                        observe_commit()
                     ctx.stream_saw_event = True
                     delta_text = event.get("delta_text", "") or ""
                     if delta_text:
@@ -1657,6 +2096,10 @@ def _chat_completions_stream(
                     usage = event.get("usage")
                     if isinstance(usage, dict):
                         ctx.actual_usage = _chat_usage_from_mapping(usage)
+                        details = usage.get("prompt_tokens_details")
+                        if isinstance(details, dict) and details:
+                            stream_usage_details.clear()
+                            stream_usage_details.update(copy.deepcopy(details))
 
                     delta: dict[str, Any] = {}
                     if first:
@@ -1713,6 +2156,8 @@ def _chat_completions_stream(
                     "completion_tokens": ctx.actual_usage.completion_tokens,
                     "total_tokens": ctx.actual_usage.total_tokens,
                 }
+                if stream_usage_details:
+                    usage_dict["prompt_tokens_details"] = copy.deepcopy(stream_usage_details)
             else:
                 prompt_tokens = sum(_estimate_text_tokens(m.get("content")) for m in messages)
                 completion_tokens = _estimate_text_tokens("".join(accumulated_text_parts))
@@ -1747,6 +2192,7 @@ def _chat_completions_stream_buffered_structured_repair(
     ctx: BudgetReservationContext,
     *,
     provider_model: str,
+    observe_commit: Callable[[], None] | None = None,
 ) -> StreamingResponse:
     completion_id = _new_chat_completion_id()
     include_usage = _should_include_stream_usage(payload)
@@ -1773,6 +2219,8 @@ def _chat_completions_stream_buffered_structured_repair(
                     provider_model=provider_model,
                     ctx=ctx,
                 )
+                if observe_commit is not None:
+                    observe_commit()
                 yield _chunk({"role": "assistant"}, None)
                 yield _chunk({"content": result["text"]}, None)
                 yield _chunk({}, result.get("finish_reason") or "stop")
@@ -1843,6 +2291,7 @@ async def create_chat_completions(
     _chat_cfg, model_error = _resolve_chat_model(payload.model, discovered)
     if model_error is not None:
         return model_error
+    observe_commit = _deferred_jetbrains_model_observation(request.app.state, payload.model)
 
     # response_format.type 유효성 검사: 지원하지 않는 type은 400으로 거부한다.
     # 허용 타입은 vertex.SUPPORTED_RESPONSE_FORMAT_TYPES 단일 출처를 공유한다(드리프트 방지).
@@ -1983,6 +2432,7 @@ async def create_chat_completions(
                 messages,
                 ctx,
                 provider_model=provider_model,
+                observe_commit=observe_commit,
             )
         return _chat_completions_stream(
             chat_client,
@@ -1992,6 +2442,7 @@ async def create_chat_completions(
             provider_model=provider_model,
             resolved_config=_chat_cfg if provider in {"vertex", "foundry", "openai_compat", "openai_compatible", "jetbrains"} else None,
             provider=provider,
+            observe_commit=observe_commit,
         )
 
     # 비스트리밍 경로: async with 가 요청 완료 전에 닫히므로 정상 동작.
@@ -2040,6 +2491,7 @@ async def create_chat_completions(
                 result_usage = _chat_usage_from_mapping(result.get("usage", {}))
                 ctx.complete(result_usage)
 
+            observe_commit()
             choice_message: dict[str, Any] = {"role": "assistant"}
             if result.get("text") is not None:
                 choice_message["content"] = result["text"]
@@ -2072,7 +2524,7 @@ async def create_chat_completions(
                         "finish_reason": result["finish_reason"],
                     }
                 ],
-                "usage": result.get("usage", {}),
+                "usage": _public_openai_usage(result.get("usage")),
             }
     except (CostBudgetExceeded, CostConfigError, CostSubsystemUnhealthy) as exc:
         return _cost_tracking_error_response(exc)
@@ -2131,6 +2583,7 @@ def _anthropic_stream(
     provider_model: str,
     resolved_config: dict[str, Any] | None,
     provider: str,
+    observe_commit: Callable[[], None] | None = None,
 ) -> StreamingResponse:
     """Anthropic SSE로 변환하는 StreamingResponse를 만든다."""
     message_id = new_anthropic_message_id()
@@ -2155,6 +2608,8 @@ def _anthropic_stream(
                 elif provider == "foundry":
                     stream_kwargs["reasoning_effort"] = None
                 async for event in chat_client.stream_chat(**stream_kwargs):
+                    if not ctx.stream_saw_event and observe_commit is not None:
+                        observe_commit()
                     ctx.stream_saw_event = True
                     delta_text = event.get("delta_text", "") or ""
                     if delta_text:
@@ -2238,6 +2693,7 @@ _NATIVE_ANTHROPIC_OPTIONAL_FIELDS = frozenset({
 def _native_anthropic_optional_params(
     raw_payload: dict[str, Any],
     params: dict[str, Any],
+    provider_model: str | None = None,
 ) -> dict[str, Any]:
     """Anthropic Messages semantic fields만 native upstream으로 전달한다."""
     optional = {
@@ -2248,8 +2704,14 @@ def _native_anthropic_optional_params(
     stop_sequences = optional.get("stop_sequences")
     if isinstance(stop_sequences, str):
         optional["stop_sequences"] = [stop_sequences]
-    if params.get("reasoning_effort") is not None and optional.get("thinking") is None:
+    if optional.get("thinking") is None and (
+        params.get("reasoning_effort") is not None
+        or supports_anthropic_thinking_binding_controls(provider_model or params.get("model"))
+    ):
         optional["thinking"] = {"type": "adaptive"}
+    thinking = optional.get("thinking")
+    if isinstance(thinking, dict):
+        optional["thinking"] = anthropic_thinking_for_model(provider_model or params.get("model"), thinking)
     return optional
 
 
@@ -2288,6 +2750,7 @@ async def _litellm_native_anthropic_messages_response(
     *,
     resolved_config: dict[str, Any] | None,
     provider_model: str,
+    observe_commit: Callable[[], None] | None = None,
 ) -> JSONResponse | StreamingResponse | dict[str, Any]:
     """Anthropic Messages ingress branch for LiteLLM native JetBrains passthrough."""
     from openai_compatible_bridge.litellm_anthropic import (
@@ -2297,7 +2760,13 @@ async def _litellm_native_anthropic_messages_response(
         run_anthropic_messages,
     )
 
-    optional_params = _native_anthropic_optional_params(raw_payload, params)
+    optional_params = _native_anthropic_optional_params(raw_payload, params, provider_model)
+    client_extra_headers: dict[str, str] = {}
+    # Repeated `anthropic-beta` headers are legal on the wire; merge them all
+    # (dedup happens later in `_merge_anthropic_beta_values`).
+    beta_values = [value.strip() for value in request.headers.getlist("anthropic-beta") if isinstance(value, str) and value.strip()]
+    if beta_values:
+        client_extra_headers["anthropic-beta"] = ",".join(beta_values)
     chat_client = _select_chat_client(request, "jetbrains")
     accounting = _cost_accounting(request) or DisabledCostAccounting()
     max_tokens = _effective_max_tokens(params["max_tokens"], "jetbrains", resolved_config) or 4096
@@ -2317,6 +2786,7 @@ async def _litellm_native_anthropic_messages_response(
             provider_model=provider_model,
             accounting=accounting,
             stream=True,
+            extra_headers=client_extra_headers or None,
         )
         iterator = iter_anthropic_messages_sse(
             registration=JETBRAINS_ANTHROPIC_MESSAGES_REGISTRATION,
@@ -2348,11 +2818,14 @@ async def _litellm_native_anthropic_messages_response(
                 status_code=502,
                 error_type="api_error",
             )
+        observation_gate = _StreamObservationGate(observe_commit, "anthropic_messages")
 
         async def event_generator():
+            observation_gate.feed_chunk(first)
             yield first
             try:
                 async for chunk in iterator:
+                    observation_gate.feed_chunk(chunk)
                     yield chunk
             except VertexAPIError as exc:
                 yield sse_event(
@@ -2377,6 +2850,7 @@ async def _litellm_native_anthropic_messages_response(
         provider_model=provider_model,
         accounting=accounting,
         stream=False,
+        extra_headers=client_extra_headers or None,
     )
     try:
         async with accounting.reservation(
@@ -2399,6 +2873,8 @@ async def _litellm_native_anthropic_messages_response(
                     "JetBrains returned a malformed Anthropic Messages payload.",
                     code="bad_gateway",
                 )
+            if observe_commit is not None and _anthropic_message_payload_is_valid(result):
+                observe_commit()
             return result
     except (CostBudgetExceeded, CostConfigError, CostSubsystemUnhealthy) as exc:
         return _anthropic_cost_tracking_error_response(exc)
@@ -2420,6 +2896,7 @@ async def _litellm_bridge_anthropic_messages_response(
     provider: str,
     provider_model: str,
     protocol: str | None,
+    observe_commit: Callable[[], None] | None = None,
 ) -> JSONResponse | StreamingResponse | dict[str, Any] | None:
     """Messages ingress branch for non-Anthropic providers through LiteLLM's chat bridge."""
     from litellm.llms.anthropic.messages.adapters.handler import (
@@ -2551,6 +3028,11 @@ async def _litellm_bridge_anthropic_messages_response(
 
         async def event_generator():
             observer = _StreamUsage("chat", provider)
+            observation_gate = _StreamObservationGate(
+                observe_commit,
+                "anthropic_messages_transformed",
+                provenance_valid=_litellm_upstream_provenance_valid(transport),
+            )
             decoder = __import__("codecs").getincrementaldecoder("utf-8")()
             sse_buffer = ""
 
@@ -2567,6 +3049,8 @@ async def _litellm_bridge_anthropic_messages_response(
                     except (TypeError, ValueError):
                         lines.append(line)
                         continue
+                    if isinstance(payload, dict):
+                        observation_gate.feed_payload(payload)
                     message = payload.get("message") if isinstance(payload, dict) else None
                     if isinstance(message, dict):
                         message["model"] = params["model"]
@@ -2699,6 +3183,8 @@ async def _litellm_bridge_anthropic_messages_response(
             }
             payload["id"] = new_anthropic_message_id()
             payload["model"] = params["model"]
+            if observe_commit is not None:
+                observe_commit()
             return payload
     except (CostBudgetExceeded, CostConfigError, CostSubsystemUnhealthy) as exc:
         return _anthropic_cost_tracking_error_response(exc)
@@ -2833,6 +3319,7 @@ async def create_anthropic_messages(
             )
         provider_model = (cfg or {}).get("provider_model", model)
 
+    observe_commit = _deferred_jetbrains_model_observation(request.app.state, model)
     provider = (cfg or {}).get("provider", "vertex")
     blocked = _vertex_blocked_info(model, "chat", provider=provider)
     if blocked is not None:
@@ -2901,6 +3388,7 @@ async def create_anthropic_messages(
             params,
             resolved_config=cfg,
             provider_model=provider_model,
+            observe_commit=observe_commit,
         )
 
     if litellm_bridge_messages_enabled():
@@ -2912,6 +3400,7 @@ async def create_anthropic_messages(
             provider=provider,
             provider_model=provider_model,
             protocol=protocol,
+            observe_commit=observe_commit,
         )
         if bridged is not None:
             return bridged
@@ -2943,7 +3432,8 @@ async def create_anthropic_messages(
                 error_type="api_error",
             )
         return _anthropic_stream(
-            chat_client, params, ctx, provider_model, cfg if provider in {"vertex", "foundry", "openai_compat", "openai_compatible", "jetbrains"} else None, provider
+            chat_client, params, ctx, provider_model, cfg if provider in {"vertex", "foundry", "openai_compat", "openai_compatible", "jetbrains"} else None, provider,
+            observe_commit=observe_commit,
         )
 
     try:
@@ -2974,6 +3464,7 @@ async def create_anthropic_messages(
                 result = await chat_client.generate(**generate_kwargs)
                 ctx.complete(_chat_usage_from_mapping(result.get("usage", {})))
 
+            observe_commit()
             return openai_result_to_anthropic(
                 result, model=params["model"], message_id=new_anthropic_message_id()
             )
@@ -3110,6 +3601,7 @@ async def _litellm_bridge_responses_response(
     provider_model: str,
     protocol: str | None,
     state_cache: ConversationStateCache,
+    observe_commit: Callable[[], None] | None = None,
 ) -> JSONResponse | StreamingResponse | dict[str, Any] | None:
     """Responses ingress branch for non-native providers through LiteLLM's chat bridge.
 
@@ -3232,9 +3724,16 @@ async def _litellm_bridge_responses_response(
                 sequence_number += 1
                 return sequence
 
+            observation_gate = _StreamObservationGate(
+                observe_commit,
+                "responses",
+                provenance_valid=_litellm_upstream_provenance_valid(transport),
+            )
             try:
                 async for event in stream:
                     payload = _wave3_plain_json(event)
+                    if isinstance(payload, dict):
+                        observation_gate.feed_payload(payload)
                     if not isinstance(payload, dict):
                         continue
                     event_type = str(payload.get("type") or "")
@@ -3374,6 +3873,8 @@ async def _litellm_bridge_responses_response(
                 response_payload=response_payload,
                 conversation_state=tool_parity_conversation_state(response_obj),
             )
+            if observe_commit is not None:
+                observe_commit()
             return response_payload
     except (CostBudgetExceeded, CostConfigError, CostSubsystemUnhealthy) as exc:
         return _cost_tracking_error_response(exc)
@@ -3427,6 +3928,7 @@ async def _responses_stream(
     resolved_config: dict[str, Any] | None,
     provider: str,
     state_cache: ConversationStateCache,
+    observe_commit: Callable[[], None] | None = None,
 ) -> StreamingResponse | JSONResponse:
     """OpenAI Responses SSE로 변환하는 StreamingResponse를 만든다."""
     response_id = new_response_id()
@@ -3452,6 +3954,8 @@ async def _responses_stream(
         stream_iter = chat_client.stream_chat(**stream_kwargs).__aiter__()
         first_event = await stream_iter.__anext__()
         has_first = True
+        if observe_commit is not None:
+            observe_commit()
     except StopAsyncIteration:
         has_first = False
     except (CostBudgetExceeded, CostConfigError, CostSubsystemUnhealthy) as exc:
@@ -3589,6 +4093,7 @@ async def _litellm_native_responses_response(
     resolved_config: dict[str, Any] | None,
     provider_model: str,
     state_cache: ConversationStateCache,
+    observe_commit: Callable[[], None] | None = None,
 ) -> JSONResponse | StreamingResponse | dict[str, Any]:
     """Responses ingress branch for LiteLLM native JetBrains OpenAI passthrough."""
     from openai_compatible_bridge.litellm_responses import (
@@ -3688,11 +4193,14 @@ async def _litellm_native_responses_response(
                 error_type="api_error",
                 code="bad_gateway",
             )
+        observation_gate = _StreamObservationGate(observe_commit, "responses")
 
         async def event_generator():
+            observation_gate.feed_chunk(first)
             yield first
             try:
                 async for chunk in iterator:
+                    observation_gate.feed_chunk(chunk)
                     yield chunk
             except VertexAPIError as exc:
                 yield responses_sse_event("error", {"error": {
@@ -3715,7 +4223,7 @@ async def _litellm_native_responses_response(
             provider="jetbrains",
             consumer=_consumer_id(request),
         ):
-            return await run_native_responses(
+            result = await run_native_responses(
                 prepared=prepared,
                 chat_client=chat_client,
                 resolved_config=resolved_config,
@@ -3723,6 +4231,9 @@ async def _litellm_native_responses_response(
                 accounting=accounting,
                 state_cache=state_cache,
             )
+            if observe_commit is not None and _responses_payload_is_valid(result):
+                observe_commit()
+            return result
     except (CostBudgetExceeded, CostConfigError, CostSubsystemUnhealthy) as exc:
         return _cost_tracking_error_response(exc)
     except VertexAPIError as exc:
@@ -3777,6 +4288,7 @@ async def create_responses(
             native_cfg, native_model_error = _resolve_chat_model(native_model_name)
             if native_model_error is not None:
                 return native_model_error
+            native_observe_commit = _deferred_jetbrains_model_observation(request.app.state, native_model_name)
             if (native_cfg or {}).get("provider") == "jetbrains":
                 native_provider_model = (native_cfg or {}).get("provider_model", native_model.strip())
                 native_protocol = (native_cfg or {}).get("protocol") or infer_jetbrains_protocol(native_provider_model)
@@ -3787,6 +4299,7 @@ async def create_responses(
                         resolved_config=native_cfg,
                         provider_model=native_provider_model,
                         state_cache=state_cache,
+                        observe_commit=native_observe_commit,
                     )
 
     try:
@@ -3807,6 +4320,7 @@ async def create_responses(
     _chat_cfg, model_error = _resolve_chat_model(params["model"])
     if model_error is not None:
         return model_error
+    observe_commit = _deferred_jetbrains_model_observation(request.app.state, params["model"])
 
     if params["response_format"] is not None:
         rf_type = params["response_format"].get("type")
@@ -3887,6 +4401,7 @@ async def create_responses(
             provider_model=provider_model,
             protocol=protocol,
             state_cache=state_cache,
+            observe_commit=observe_commit,
         )
         if bridged is not None:
             return bridged
@@ -3914,6 +4429,7 @@ async def create_responses(
             _chat_cfg if provider in {"vertex", "foundry", "openai_compat", "openai_compatible", "jetbrains"} else None,
             provider,
             state_cache,
+            observe_commit=observe_commit,
         )
 
     try:
@@ -3945,6 +4461,7 @@ async def create_responses(
                 result = await chat_client.generate(**generate_kwargs)
             ctx.complete(_chat_usage_from_mapping(result.get("usage", {})))
 
+            observe_commit()
             response_id = new_response_id()
             state_cache.save_response(
                 response_id,
