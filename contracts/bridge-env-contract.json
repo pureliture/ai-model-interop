@@ -40,6 +40,7 @@
     "JETBRAINS_AI_AUTH_MODE": {"type": "enum", "values": ["bearer", "jwt"], "case_insensitive": true},
     "JETBRAINS_AI_OAUTH_FILE": {"type": "secret"},
     "JETBRAINS_AI_HTTP_TIMEOUT_SECONDS": {"type": "number", "min": 0.01, "max": 3600},
+    "JETBRAINS_OBSERVED_MODELS_PATH": {"type": "path"},
     "LITELLM_NATIVE_RESPONSES": {"type": "boolean"},
     "LITELLM_NATIVE_MESSAGES": {"type": "boolean"},
     "LITELLM_CHAT_PROVIDERS": {"type": "csv"},

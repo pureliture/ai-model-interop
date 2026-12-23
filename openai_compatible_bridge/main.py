@@ -18,13 +18,21 @@ import json
 import logging
 import os
 import re
+import tempfile
+import threading
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - platform dependent
+    fcntl = None
 
 import httpx
 import time
 import uuid
 from collections.abc import Callable, Mapping
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
 from functools import lru_cache
+from pathlib import Path
 from typing import Any, AsyncGenerator, Literal
 
 from fastapi import FastAPI, Header, Request
@@ -1196,7 +1204,7 @@ async def lifespan(app: FastAPI):
     app.state.vertex_rerank_client = VertexRerankClient()
     app.state.jetbrains_chat_client = JetBrainsChatClient()
     app.state.conversation_state = get_default_conversation_state_cache()
-    app.state.observed_jetbrains_models = {}
+    _initialize_observed_jetbrains_models(app.state)
     app.state.cost_accounting = build_async_cost_accounting(os.environ)
     _install_cost_clients(app)
     try:
@@ -1416,6 +1424,10 @@ def _discovered_jetbrains_model_object(model_id: str, cfg: dict[str, Any]) -> di
 
 
 _OBSERVED_JETBRAINS_MODELS_CAP = 128
+_OBSERVED_JETBRAINS_MODELS_PATH_ENV = "JETBRAINS_OBSERVED_MODELS_PATH"
+_OBSERVED_JETBRAINS_MODELS_FILENAME = "observed-jetbrains-models.json"
+_OBSERVED_JETBRAINS_MODELS_FILE_MAX_BYTES = 64 * 1024
+_OBSERVED_JETBRAINS_MODELS_WRITE_LOCK = threading.RLock()
 
 
 def _jetbrains_family_key(model_id: str) -> tuple[str, ...]:
@@ -1495,6 +1507,215 @@ def _dynamic_jetbrains_native_id(model: Any) -> str | None:
     return native
 
 
+def _canonical_observed_jetbrains_model_key(model: Any) -> str | None:
+    """Canonical persistable/advertisable dynamic model key, or None when excluded."""
+    native = _dynamic_jetbrains_native_id(model)
+    if native is None:
+        return None
+    key = f"{JETBRAINS_DYNAMIC_MODEL_PREFIX}{native}"
+    if not _model_in_list(key):
+        return None
+    return key
+
+
+def _sanitize_observed_jetbrains_models(entries: Any) -> tuple[dict[str, None], int]:
+    observed: dict[str, None] = {}
+    dropped = 0
+    for entry in entries:
+        key = _canonical_observed_jetbrains_model_key(entry)
+        if key is None or key in observed:
+            dropped += 1
+            continue
+        if len(observed) >= _OBSERVED_JETBRAINS_MODELS_CAP:
+            observed.pop(next(iter(observed)), None)
+        observed[key] = None
+    return observed, dropped
+
+
+def _normalize_observed_jetbrains_models_path(value: Any) -> Path:
+    raw = os.fspath(value)
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("observed JetBrains models path must be a non-empty string")
+    return Path(os.path.abspath(os.path.expanduser(raw)))
+
+
+def _default_observed_jetbrains_models_path() -> Path:
+    data_dir = Path("/data")
+    if not data_dir.is_dir():
+        data_dir = Path.home() / ".local" / "share" / "ai-model-interop"
+    return data_dir / _OBSERVED_JETBRAINS_MODELS_FILENAME
+
+
+def _resolve_observed_jetbrains_models_path(state: Any) -> Path:
+    configured = getattr(state, "observed_jetbrains_models_path", None)
+    if configured is not None:
+        return _normalize_observed_jetbrains_models_path(configured)
+    from_env = os.getenv(_OBSERVED_JETBRAINS_MODELS_PATH_ENV, "")
+    if from_env.strip():
+        return _normalize_observed_jetbrains_models_path(from_env)
+    return _default_observed_jetbrains_models_path()
+
+
+def _load_observed_jetbrains_models(path: Path) -> dict[str, None]:
+    logger = logging.getLogger("openai_compatible_bridge")
+    try:
+        if path.stat().st_size > _OBSERVED_JETBRAINS_MODELS_FILE_MAX_BYTES:
+            logger.warning("ignoring oversized observed JetBrains models state file: %s", path)
+            return {}
+        with path.open(encoding="utf-8") as source:
+            payload = json.load(source, object_pairs_hook=_unique_json_object)
+    except FileNotFoundError:
+        return {}
+    except Exception as exc:
+        logger.warning("could not load observed JetBrains models from %s: %s", path, exc)
+        return {}
+
+    if (
+        not isinstance(payload, dict)
+        or type(payload.get("version")) is not int
+        or payload.get("version") != 1
+        or not isinstance(payload.get("models"), list)
+    ):
+        logger.warning("invalid observed JetBrains models state schema in %s", path)
+        return {}
+
+    try:
+        observed, dropped = _sanitize_observed_jetbrains_models(payload["models"])
+    except Exception as exc:
+        logger.warning("could not validate observed JetBrains models in %s: %s", path, exc)
+        return {}
+    if dropped:
+        logger.warning("ignored %d invalid observed JetBrains model entries in %s", dropped, path)
+    return observed
+
+
+def _write_observed_jetbrains_models(path: Path, observed: Mapping[str, None]) -> None:
+    parent = path.parent
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temp_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent,
+            prefix=f".{path.name}.",
+            delete=False,
+        ) as temporary:
+            temp_name = temporary.name
+            if hasattr(os, "fchmod"):
+                os.fchmod(temporary.fileno(), 0o600)
+            json.dump(
+                {"version": 1, "models": list(observed)},
+                temporary,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            temporary.write("\n")
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        os.replace(temp_name, path)
+        temp_name = None
+    finally:
+        if temp_name is not None:
+            with suppress(OSError):
+                os.unlink(temp_name)
+
+
+@contextmanager
+def _observed_jetbrains_models_advisory_lock(path: Path):
+    """Best-effort interprocess lock for the observed-models read-merge-write cycle."""
+    logger = logging.getLogger("openai_compatible_bridge")
+    if fcntl is None:
+        logger.warning(
+            "fcntl is unavailable; persisting observed JetBrains models without multi-writer coordination: %s",
+            path,
+        )
+        yield False
+        return
+
+    lock_path = path.with_name(path.name + ".lock")
+    fd: int | None = None
+    locked = False
+    try:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(lock_path, flags, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
+        except Exception as exc:
+            logger.warning(
+                "could not acquire observed JetBrains models lock %s: %s; continuing without multi-writer coordination",
+                lock_path,
+                exc,
+            )
+        yield locked
+    finally:
+        if fd is not None:
+            if locked:
+                with suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            with suppress(OSError):
+                os.close(fd)
+
+
+def _merge_persisted_observed_jetbrains_models(
+    persisted: Mapping[str, None],
+    incoming: Mapping[str, None],
+) -> dict[str, None]:
+    merged = dict(persisted)
+    for candidate in incoming:
+        key = _canonical_observed_jetbrains_model_key(candidate)
+        if key is None or key in merged:
+            continue
+        while len(merged) >= _OBSERVED_JETBRAINS_MODELS_CAP:
+            merged.pop(next(iter(merged)), None)
+        merged[key] = None
+    return merged
+
+
+def _persistable_observed_jetbrains_models(observed: Any) -> dict[str, None]:
+    if not isinstance(observed, dict):
+        return {}
+    logger = logging.getLogger("openai_compatible_bridge")
+    try:
+        persistable, _ = _sanitize_observed_jetbrains_models(observed)
+    except Exception as exc:
+        logger.warning("could not validate observed JetBrains models for persistence: %s", exc)
+        return {}
+    return persistable
+
+
+def _persist_observed_jetbrains_models(state: Any, observed: Mapping[str, None]) -> None:
+    logger = logging.getLogger("openai_compatible_bridge")
+    configured = getattr(state, "observed_jetbrains_models_path", None)
+    if configured is None:
+        return
+    try:
+        path = _normalize_observed_jetbrains_models_path(configured)
+        with _observed_jetbrains_models_advisory_lock(path):
+            persisted = _load_observed_jetbrains_models(path)
+            merged = _merge_persisted_observed_jetbrains_models(persisted, observed)
+            # All values are None, so dict equality is a key-set comparison. Disk order
+            # is insertion/merge order rather than hot-path recency; order-only LRU
+            # movement must not cause a filesystem write.
+            if merged != persisted:
+                _write_observed_jetbrains_models(path, merged)
+    except Exception as exc:
+        logger.warning("could not persist observed JetBrains models to %s: %s", configured, exc)
+
+
+def _initialize_observed_jetbrains_models(state: Any) -> None:
+    logger = logging.getLogger("openai_compatible_bridge")
+    try:
+        path = _resolve_observed_jetbrains_models_path(state)
+    except Exception as exc:
+        logger.warning("could not resolve observed JetBrains models state path: %s", exc)
+        path = None
+    state.observed_jetbrains_models_path = path
+    state.observed_jetbrains_models = _load_observed_jetbrains_models(path) if path is not None else {}
+
+
 def _observe_dynamic_jetbrains_model(state: Any, model: Any) -> None:
     """Remember a dynamically-routed `jetbrains:*` model so /v1/models can advertise it.
 
@@ -1502,8 +1723,8 @@ def _observe_dynamic_jetbrains_model(state: Any, model: Any) -> None:
     before the local Junie build lists it; the bridge accepts those ids for
     traffic but discovery-only clients never see them. Rows first seen in
     traffic are advertised with sibling-inherited limits until the JAR catches
-    up (discovery and static registry rows always win at merge time). This is
-    in-memory only: a restart simply re-learns from the next request.
+    up (discovery and static registry rows always win at merge time). Accepted
+    rows are also persisted atomically so a restart does not hide them again.
 
     Insertion order is the eviction order: re-observing a live model moves it
     to the most-recent end (LRU-on-hit), and the oldest entry is evicted once
@@ -1515,15 +1736,20 @@ def _observe_dynamic_jetbrains_model(state: Any, model: Any) -> None:
     if native is None:
         return
     key = f"{JETBRAINS_DYNAMIC_MODEL_PREFIX}{native}"
-    observed = getattr(state, "observed_jetbrains_models", None)
-    if observed is None:
-        observed = {}
-        state.observed_jetbrains_models = observed
-    if key in observed:
-        del observed[key]
-    while len(observed) >= _OBSERVED_JETBRAINS_MODELS_CAP:
-        observed.pop(next(iter(observed)), None)
-    observed[key] = None
+    with _OBSERVED_JETBRAINS_MODELS_WRITE_LOCK:
+        observed = getattr(state, "observed_jetbrains_models", None)
+        if observed is None:
+            observed = {}
+            state.observed_jetbrains_models = observed
+        before = _persistable_observed_jetbrains_models(observed)
+        if key in observed:
+            del observed[key]
+        while len(observed) >= _OBSERVED_JETBRAINS_MODELS_CAP:
+            observed.pop(next(iter(observed)), None)
+        observed[key] = None
+        after = _persistable_observed_jetbrains_models(observed)
+        if after != before:
+            _persist_observed_jetbrains_models(state, after)
 
 
 def _sse_event_fields(event_text: Any) -> tuple[str | None, dict[str, Any] | None]:
@@ -4687,6 +4913,7 @@ def _lifespan_with_factories(
             else JetBrainsChatClient()
         )
         app.state.conversation_state = get_default_conversation_state_cache()
+        _initialize_observed_jetbrains_models(app.state)
         app.state.cost_accounting = cost_accounting_factory()
         _install_cost_clients(app)
         try:
