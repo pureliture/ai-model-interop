@@ -389,7 +389,7 @@ Client 요청에는 provider field를 넣지 않습니다. `model` 값이 regist
 |---|---|---|
 | `BRIDGE_API_KEY` | `""` | Client request 보호용 선택적 Bearer token. |
 | `BRIDGE_CONSUMER_KEYS_JSON` | `""` | consumer별 추가 API key를 `{ "<raw-api-key>": "repowise" }` 형태로 매핑하는 Secret JSON. 실제 키는 Secret에만 저장. |
-| `BRIDGE_CORS_ALLOW_ORIGINS` | `""` | 허용할 브라우저 Origin을 쉼표로 지정. 비우면 브라우저 cross-origin 접근이 없으며 `*`는 무시. |
+| `BRIDGE_CORS_ALLOW_ORIGINS` | `""` | 허용할 브라우저 exact Origin을 쉼표로 지정. 비우면 브라우저 cross-origin 접근이 없으며 `*`는 무시. direct browser UI와 SDK header 주의는 아래 CORS 절 참고. |
 | `EMBEDDINGS_MAX_REQUEST_BYTES` | `1048576` | `/v1/embeddings` HTTP 본문 최대 바이트. JSON 파싱 전에 검사하며 초과 시 `413/request_too_large`. Content-Length가 없는 전송에도 적용. 모델의 토큰 제한과는 별개. |
 | `EMBEDDINGS_MAX_INFLIGHT` | `32` | 프로세스당 embedding 요청 처리 상한과 실제 Vertex embedding HTTP 전송 상한에 같은 값을 적용(1 이상). 포화 시 슬롯이 빌 때까지 FIFO(도착 순서)로 대기하며 신규 요청이 대기자를 앞지르지 않음. 요청 상태는 `/readyz`의 `embeddings.inflight`, `embeddings.queue_depth`, `embeddings.capacity`로 계측(리미터가 없거나 metrics 실패 시 `embeddings: null`로 폴백하고 상태 코드는 `cost_tracking`만으로 결정). |
 | `EMBEDDINGS_QUEUE_TIMEOUT_SECONDS` | `30` | embedding 슬롯 대기 상한(초, 유한한 0 이상). 상한 초과 시에만 `429/embedding_concurrency_limit`과 `Retry-After: 2`. `0`은 포화 시 즉시 거부를 복원. 음수·비정상 값은 기동 실패. 대기 중 본문도 요청별 바이트 제한 적용. |
@@ -451,6 +451,14 @@ Client 요청에는 provider field를 넣지 않습니다. `model` 값이 regist
 | `COST_BILLING_BIGQUERY_TABLE` | `""` | Cloud Billing export table. |
 | `COST_RETENTION_REQUEST_DAYS` | `90` | Request-level 비용 원장 보존 기간. |
 | `COST_RETENTION_AGGREGATE_MONTHS` | `13` | Aggregate/reconciliation 보존 기간. |
+
+#### 브라우저 direct access와 CORS
+
+`BRIDGE_CORS_ALLOW_ORIGINS`의 기본값인 빈 문자열은 어떤 브라우저 Origin도 허용하지 않습니다. `Origin` 헤더가 있는 요청은 애플리케이션 진입 전에 `403 origin_not_allowed`로 거부되고, `Origin`이 없는 서버사이드 SDK/CLI/curl 흐름은 영향을 받지 않습니다. `*` 값은 경고와 함께 무시되며 전체 허용으로 해석되지 않습니다.
+
+향후 browser UI가 gateway를 직접 호출하게 되면 배포 전에 UI의 exact origin(scheme, host, port까지 일치)만 쉼표로 등록합니다. 예: `https://ui.example.com` 또는 `http://localhost:3000`. 와일드카드나 broad suffix 대신 실제 serving origin을 사용해야 하며, reverse proxy/포트가 바뀌면 origin도 함께 바뀝니다.
+
+공식 browser JS SDK는 `x-stainless-*` 계열 진단 헤더를, provider integration은 별도 custom header를 붙일 수 있습니다. CORS header allowlist는 의도적으로 명시적이므로 이런 헤더는 preflight에서 거부될 수 있습니다. direct browser UI를 추가할 때는 실제 `Access-Control-Request-Headers`를 확인하고 필요한 header만 코드의 `_CORS_ALLOW_HEADERS`와 regression test에 추가한 뒤 배포하세요. header allowlist를 wildcard로 열지 않습니다.
 
 <details>
 <summary><b>💡 복잡한 모델 라우팅 추가 방법</b></summary>
