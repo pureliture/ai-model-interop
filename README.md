@@ -266,7 +266,7 @@ JetBrains AI는 Grazie Gateway를 통해 OpenAI, Anthropic (Claude), xAI (Grok),
   - OAuth access token은 일반적으로 1시간 동안 유효하다. 브리지는 만료 60초 전부터 refresh를 수행하며, 여러 worker/request가 동시에 만료를 만나도 저장소 옆의 lock 파일에 `flock`을 걸어 갱신을 직렬화하고 refresh token rotation을 원자적으로 저장한다.
   - 갱신이 실패하거나 저장소가 복구 불가능한 `refresh_in_progress` 상태로 남으면 요청은 HTTP 401 `provider_auth_error`로 거절된다. 응답에는 `interop auth login --output <oauth-file> --replace` 형태의 재로그인 안내가 포함되며, upstream 응답이나 token 값은 노출하지 않는다.
 * Base URL: `JETBRAINS_AI_BASE_URL` (기본값: `https://ingrazzio-cloud-prod.labs.jb.gg`)
-* 동적 모델: `jetbrains:<native-model>` prefix로 registry 없이 직접 호출 가능 (예: `jetbrains:gpt-5.4`). Junie discovery가 Grazie 카탈로그보다 늦게 갱신될 때를 대비해, upstream이 실제로 수용한 dynamic 모델은 같은 세대의 discovery sibling이 선언한 `context_length`/`max_tokens`를 상속받아 `/v1/models`에 인메모리로 광고된다 (최대 128개, 재관측 시 최신으로 이동하는 LRU-on-hit, 재시작 시 초기화, discovery/registry 행이 항상 우선). "수용"의 판정은 정확하다: non-stream은 HTTP 2xx이면서 의미적으로 정상인 payload(Anthropic은 `type: message` + content list + error 없음, Responses는 error type/key와 `failed`/`cancelled`/`error` status가 없는 것)만 기록하고, stream은 첫 raw byte가 아니라 첫 완결 SSE event가 `error`/`response.failed`/실패 status가 아닌 정상 이벤트일 때만 기록한다(keep-alive `ping`은 판정을 보류하고 다음 이벤트를 본다). upstream이 404 등으로 거부한 typo 모델이나 HTTP 200이어도 semantic error payload를 반환한 모델은 광고되지 않으며, retrieve(`/v1/models/{id}`)도 목록에 실제로 나오는 모델만 200을 반환한다 — 미관측 dynamic id는 404를 유지하고, `MODEL_LIST_INCLUDE`가 설정되면 목록 필터에서 빠진 관측 모델의 retrieve도 404다. dynamic id 검증은 observe/retrieve/list 세 경로가 하나의 canonicalizer를 공유한다: outer whitespace는 trim이 아니라 strict reject(`jetbrains:%20x%20` → 404), `.`/`..` path segment와 charset 위반도 거부한다. 이 `_model_in_list` 일치 계약은 observed-dynamic fallback 행에 한정되며, static/discovery 모델의 기존 retrieve 동작(등록 여부 기준 200)은 바뀌지 않는다. 또한 이 검증은 관측·광고 게이트일 뿐 traffic ingress와 별개다 — whitespace가 붙은 요청 model id는 strip 후 upstream으로 그대로 호출될 수 있지만 dynamic id로는 strict reject되어 어떤 경우에도 관측·광고되지 않는다. 관측 상태는 프로세스 인메모리이므로 멀티워커 배포에서는 워커 간 공유되지 않는다. 상속은 `-` 토큰 단위의 family/generation 키가 정확히 일치하는 donor만 사용한다(예: `claude-sonnet-5-6`은 `claude-sonnet-5-5`에서 상속하지만 `gpt-6mini`는 `gpt-6`에서, `gemini-9-ultra`는 `gemini-3.1-pro-preview`에서 상속하지 않는다).
+* 동적 모델: `jetbrains:<native-model>` prefix로 registry 없이 직접 호출 가능 (예: `jetbrains:gpt-5.4`). Junie discovery가 Grazie 카탈로그보다 늦게 갱신될 때를 대비해, upstream이 실제로 수용한 dynamic 모델은 같은 세대의 discovery sibling이 선언한 `context_length`/`max_tokens`를 상속받아 `/v1/models`에 광고되고 관측 상태 파일에 보존된다 (최대 128개, 인메모리에서는 재관측 시 최신으로 이동하는 LRU-on-hit, 디스크는 hot-path 재작성을 피하기 위해 최초 삽입/merge 순서를 유지, 재시작 시 상태 파일에서 복원, discovery/registry 행이 항상 우선). "수용"의 판정은 정확하다: non-stream은 HTTP 2xx이면서 의미적으로 정상인 payload(Anthropic은 `type: message` + content list + error 없음, Responses는 error type/key와 `failed`/`cancelled`/`error` status가 없는 것)만 기록하고, stream은 첫 raw byte가 아니라 첫 완결 SSE event가 `error`/`response.failed`/실패 status가 아닌 정상 이벤트일 때만 기록한다(keep-alive `ping`은 판정을 보류하고 다음 이벤트를 본다). upstream이 404 등으로 거부한 typo 모델이나 HTTP 200이어도 semantic error payload를 반환한 모델은 광고되지 않으며, retrieve(`/v1/models/{id}`)도 목록에 실제로 나오는 모델만 200을 반환한다 — 미관측 dynamic id는 404를 유지하고, `MODEL_LIST_INCLUDE`가 설정되면 목록 필터에서 빠진 관측 모델의 retrieve도 404다. dynamic id 검증은 observe/retrieve/list 세 경로가 하나의 canonicalizer를 공유한다: outer whitespace는 trim이 아니라 strict reject(`jetbrains:%20x%20` → 404), `.`/`..` path segment와 charset 위반도 거부한다. 이 `_model_in_list` 일치 계약은 observed-dynamic fallback 행에 한정되며, static/discovery 모델의 기존 retrieve 동작(등록 여부 기준 200)은 바뀌지 않는다. 또한 이 검증은 관측·광고 게이트일 뿐 traffic ingress와 별개다 — whitespace가 붙은 요청 model id는 strip 후 upstream으로 그대로 호출될 수 있지만 dynamic id로는 strict reject되어 어떤 경우에도 관측·광고되지 않는다. 관측 상태 파일은 `<state-file>.lock`에 대한 POSIX `fcntl.flock` advisory lock 아래 read-merge-write로 갱신되므로 single-host shared filesystem 안의 multi-worker/multi-instance writer는 서로의 모델을 merge한다. `fcntl`이 없거나 lock을 열 수 없으면 warning을 남기고 best-effort로 계속하며 inference와 인메모리 관측 상태는 유지한다. 상속은 `-` 토큰 단위의 family/generation 키가 정확히 일치하는 donor만 사용한다(예: `claude-sonnet-5-6`은 `claude-sonnet-5-5`에서 상속하지만 `gpt-6mini`는 `gpt-6`에서, `gemini-9-ultra`는 `gemini-3.1-pro-preview`에서 상속하지 않는다).
 * Codex `/v1/responses` 호환성: Codex 0.171 HTTP full replay에서 static/non-incremental `function`/`custom` namespace declaration을 flattening round-trip으로 지원한다. 브리지는 `(kind, namespace, name)`을 request-scoped `ToolBinding`에 보존하고, non-default namespace tool은 deterministic stable alias로 upstream에 노출한다. downstream `function_call`/`custom_tool_call`의 stream/non-stream 출력에는 exact inverse로 logical bare name과 원래 namespace를 복원한다. default `functions` namespace tool은 upstream에 bare name으로 노출하고 downstream에서는 `namespace`를 생략한다. replay된 `message` item의 `id`와 `reasoning.encrypted_content`도 수용해 multi-turn reasoning round-trip을 유지한다.
   - 지원: POST `/v1/responses`, Codex 0.171 HTTP full replay, top-level `tools` 또는 `additional_tools`의 static namespace declaration, default/non-default function/custom tool, stream/non-stream exact namespace round-trip, canonically identical duplicate `additional_tools` batch dedupe.
   - malformed structural input은 HTTP 400 `invalid_request_error`로 거부한다. valid하지만 이 flattening mode가 표현할 수 없는 tool/batch/choice는 provider 호출 전 HTTP 400 `unsupported_parameter`로 거부한다.
@@ -404,6 +404,7 @@ Client 요청에는 provider field를 넣지 않습니다. `model` 값이 regist
 | `FOUNDRY_TOKEN` | `""` | Foundry bearer token. 운영에서는 Kubernetes Secret 또는 로컬 `.env`에만 저장. |
 | `FOUNDRY_HTTP_TIMEOUT_SECONDS` | `HTTP_TIMEOUT_SECONDS` | 선택적 Foundry HTTP timeout(초). |
 | `JETBRAINS_AI_HTTP_TIMEOUT_SECONDS` | `HTTP_TIMEOUT_SECONDS` | 선택적 JetBrains HTTP timeout(초); OAuth 토큰 갱신 제한과 별개. |
+| `JETBRAINS_OBSERVED_MODELS_PATH` | `""` | upstream이 수락한 dynamic JetBrains 모델 ID만 저장하는 상태 파일 경로. 빈 값이면 `/data`가 있을 때 `/data/observed-jetbrains-models.json`, 없으면 기존 로컬 상태 디렉터리의 `~/.local/share/ai-model-interop/observed-jetbrains-models.json` 사용. 토큰/프롬프트/사용자 데이터는 저장하지 않으며 쓰기 실패는 경고만 남기고 추론 요청을 실패시키지 않음. |
 | `OLLAMA_HTTP_TIMEOUT_SECONDS` | `HTTP_TIMEOUT_SECONDS` | 선택적 Ollama HTTP timeout(초). |
 | `OPENAI_COMPAT_HTTP_TIMEOUT_SECONDS` | `HTTP_TIMEOUT_SECONDS` | 선택적 OpenAI 호환 upstream HTTP timeout(초). |
 | `LITELLM_NATIVE_RESPONSES` | `false` | JetBrains `openai_responses`의 `/v1/responses` native passthrough. 명시 값이 legacy alias보다 우선하며 unset일 때만 `LITELLM_CODEX_JETBRAINS` fallback. |
@@ -451,6 +452,14 @@ Client 요청에는 provider field를 넣지 않습니다. `model` 값이 regist
 | `COST_BILLING_BIGQUERY_TABLE` | `""` | Cloud Billing export table. |
 | `COST_RETENTION_REQUEST_DAYS` | `90` | Request-level 비용 원장 보존 기간. |
 | `COST_RETENTION_AGGREGATE_MONTHS` | `13` | Aggregate/reconciliation 보존 기간. |
+
+#### Dynamic JetBrains 관측 상태 운영
+
+`JETBRAINS_OBSERVED_MODELS_PATH`가 가리키는 상태 파일과 인접한 `<path>.lock`은 같은 writable directory에 있어야 한다. POSIX에서는 그 lock을 `fcntl.flock`으로 잡고 read-merge-write해 single-host shared filesystem 범위의 multi-writer lost update를 방지한다. network filesystem이나 multi-node 분산 일관성은 이 lock만으로 보장하지 않는다.
+
+k3s/Helm에서는 pod recreate 간 보존을 위해 chart/values에 persistent volume mount와 `JETBRAINS_OBSERVED_MODELS_PATH` env wiring을 함께 명시해야 한다. 이 저장소는 `ai-platform-ops` chart를 변경하지 않는다. volume이 없거나 경로가 unwritable이면 runtime은 warning만 남기고 계속 동작하지만 pod recreate 후 복원은 보장되지 않는다.
+
+디스크의 모델 순서는 요청마다 최신으로 재정렬하지 않고 최초 insertion/merge order를 유지한다. 인메모리는 LRU-on-hit으로 재정렬하지만, 이미 저장된 모델의 반복 호출 때문에 hot path에서 파일을 다시 쓰지 않기 위한 의도적 tradeoff다.
 
 #### 브라우저 direct access와 CORS
 
@@ -644,7 +653,7 @@ Non-stream은 예산 초과 시 HTTP 429 `budget_exceeded`, admission 불가 시
 
 #### SQLite 로컬 호환
 
-`COST_LEDGER_BACKEND=sqlite`는 새 runtime에서도 선택 가능한 로컬 호환 기본값이며 **공유 multi-pod 예산 보장은 없습니다**. PostgreSQL 선택 시 SQLite 파일을 열거나 자동 fallback하지 않습니다. Docker Compose의 `/data` mount는 SQLite 호환용으로 유지하며, 기존 파일을 이관하거나 삭제하지 않습니다.
+`COST_LEDGER_BACKEND=sqlite`는 새 runtime에서도 선택 가능한 로컬 호환 기본값이며 **공유 multi-pod 예산 보장은 없습니다**. PostgreSQL 선택 시 SQLite 파일을 열거나 자동 fallback하지 않습니다. Docker Compose의 `/data` mount는 SQLite 호환 원장과 dynamic JetBrains 관측 상태를 함께 보존하며, 기존 파일을 이관하거나 삭제하지 않습니다.
 
 ```bash
 mkdir -p ./data

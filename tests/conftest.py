@@ -50,6 +50,15 @@ def _isolate_litellm_feature_flags():
                 os.environ[name] = value
 
 
+@pytest.fixture(autouse=True)
+def _isolate_observed_jetbrains_models_state(tmp_path, monkeypatch):
+    """앱 lifespan이 실제 개발/운영 상태 파일을 읽거나 쓰지 않도록 격리한다."""
+    monkeypatch.setenv(
+        _app._OBSERVED_JETBRAINS_MODELS_PATH_ENV,
+        str(tmp_path / "observed-jetbrains-models.json"),
+    )
+
+
 # bridge app이 Vertex provider에서 가져오는 심볼 이름들.
 _REBOUND_SYMBOLS = (
     "VertexAPIError",

@@ -10,6 +10,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import stat
+import threading
+from pathlib import Path
 
 import httpx
 import pytest
@@ -317,8 +321,6 @@ def test_input_transformations_summary_extraction():
 
 
 def test_input_transformations_logged_on_generate(caplog):
-    import logging
-
     def handler(request):
         return httpx.Response(200, json={
             "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-sonnet-5-6",
@@ -430,6 +432,439 @@ def test_successful_stream_observes_model(discovery_off):
         assert response.status_code == 200
         ids = {row["id"] for row in client.get("/v1/models").json()["data"]}
         assert "jetbrains:claude-sonnet-5-7" in ids
+
+
+# --- 5b. Observed model persistence across restarts ---------------------------------
+
+class _StaticJunieDiscovery:
+    enabled = True
+    stale = False
+
+    def __init__(self, rows):
+        self._rows = rows
+
+    async def refresh(self):
+        return self._rows
+
+
+def _use_static_discovery(monkeypatch, rows):
+    monkeypatch.setattr(main, "discovery_from_env", lambda: _StaticJunieDiscovery(rows))
+
+
+def _sonnet55_discovery_rows():
+    return {
+        "jetbrains:claude-sonnet-5-5": {
+            "provider": "jetbrains",
+            "kind": "chat",
+            "provider_model": "claude-sonnet-5-5",
+            "protocol": "anthropic_messages",
+            "context_length": 1000000,
+            "max_tokens": 128000,
+        }
+    }
+
+
+def _set_observed_state_path(monkeypatch, path: Path) -> None:
+    monkeypatch.setenv(main._OBSERVED_JETBRAINS_MODELS_PATH_ENV, str(path))
+
+
+def test_observed_persistence_cold_start_missing_file_stays_unobserved(monkeypatch, tmp_path):
+    state_path = tmp_path / "state" / "observed.json"
+    _set_observed_state_path(monkeypatch, state_path)
+    _use_static_discovery(monkeypatch, _sonnet55_discovery_rows())
+    app = _discovery_disabled_app(_FakeJetBrains)
+
+    with TestClient(app) as client:
+        assert client.get("/v1/models/jetbrains:claude-sonnet-5-6").status_code == 404
+        ids = {row["id"] for row in client.get("/v1/models").json()["data"]}
+        assert "jetbrains:claude-sonnet-5-6" not in ids
+    assert not state_path.exists()
+
+
+def test_observed_model_persists_and_simulated_restart_advertises_it(monkeypatch, tmp_path):
+    state_path = tmp_path / "state" / "observed.json"
+    _set_observed_state_path(monkeypatch, state_path)
+    _use_static_discovery(monkeypatch, _sonnet55_discovery_rows())
+    target = "jetbrains:claude-sonnet-5-6"
+
+    fake = _FakeJetBrains()
+    first_app = _discovery_disabled_app(lambda: fake)
+    with TestClient(first_app) as client:
+        assert client.get(f"/v1/models/{target}").status_code == 404
+        response = client.post("/v1/chat/completions", json={
+            "model": target,
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+        assert response.status_code == 200, response.text
+
+    assert json.loads(state_path.read_text(encoding="utf-8")) == {"version": 1, "models": [target]}
+    assert stat.S_IMODE(state_path.stat().st_mode) == 0o600
+
+    restarted_app = _discovery_disabled_app(_FakeJetBrains)
+    with TestClient(restarted_app) as client:
+        rows = {row["id"]: row for row in client.get("/v1/models").json()["data"]}
+        assert target in rows
+        retrieved_response = client.get(f"/v1/models/{target}")
+        assert retrieved_response.status_code == 200
+        for body in (rows[target], retrieved_response.json()):
+            assert body["context_length"] == 1000000
+            assert body["max_tokens"] == 128000
+
+
+def test_reobserving_already_persisted_model_does_not_rewrite_file(monkeypatch, tmp_path, discovery_off):
+    state_path = tmp_path / "state" / "observed.json"
+    _set_observed_state_path(monkeypatch, state_path)
+    writes = []
+    original_write = main._write_observed_jetbrains_models
+
+    def counting_write(path, observed):
+        writes.append((path, list(observed)))
+        return original_write(path, observed)
+
+    monkeypatch.setattr(main, "_write_observed_jetbrains_models", counting_write)
+    fake = _FakeJetBrains()
+    app = _discovery_disabled_app(lambda: fake)
+    with TestClient(app) as client:
+        for _ in range(2):
+            response = client.post("/v1/chat/completions", json={
+                "model": "jetbrains:claude-sonnet-5-6",
+                "messages": [{"role": "user", "content": "hi"}],
+            })
+            assert response.status_code == 200, response.text
+
+    assert writes == [(state_path, ["jetbrains:claude-sonnet-5-6"])]
+    assert json.loads(state_path.read_text(encoding="utf-8"))["models"] == ["jetbrains:claude-sonnet-5-6"]
+
+
+def test_persisted_invalid_entries_are_dropped_on_load(monkeypatch, tmp_path):
+    import openai_compatible_bridge.providers.vertex as vertex_mod
+
+    monkeypatch.setattr(vertex_mod, "MODEL_LIST_INCLUDE", "")
+    state_path = tmp_path / "observed.json"
+    valid_a = "jetbrains:claude-sonnet-5-6"
+    valid_b = "jetbrains:gemini-3.1-pro-preview"
+    invalid_entries = [
+        valid_a,
+        " jetbrains:claude-sonnet-5-6",
+        "jetbrains:claude-sonnet-5-6 ",
+        "jetbrains:a/../secret",
+        "jetbrains:..",
+        "claude-sonnet-5-6",
+        "jetbrains:" + "a" * 300,
+        "",
+        None,
+        42,
+    ]
+    state_path.write_text(json.dumps({"version": 1, "models": [valid_a, *invalid_entries, valid_b]}), encoding="utf-8")
+    _set_observed_state_path(monkeypatch, state_path)
+    app = _discovery_disabled_app(_FakeJetBrains)
+
+    with TestClient(app) as client:
+        assert list(app.state.observed_jetbrains_models) == [valid_a, valid_b]
+        ids = {row["id"] for row in client.get("/v1/models").json()["data"]}
+        assert valid_a in ids and valid_b in ids
+        assert "jetbrains:a/../secret" not in ids
+        assert "jetbrains:claude-sonnet-5-6 " not in ids
+
+
+def test_model_list_include_governs_persisted_entries_on_load(monkeypatch, tmp_path):
+    import openai_compatible_bridge.providers.vertex as vertex_mod
+
+    monkeypatch.setattr(vertex_mod, "MODEL_LIST_INCLUDE", "jetbrains:claude-keep*")
+    state_path = tmp_path / "observed.json"
+    state_path.write_text(json.dumps({"version": 1, "models": [
+        "jetbrains:claude-keep-1",
+        "jetbrains:claude-drop-1",
+    ]}), encoding="utf-8")
+    _set_observed_state_path(monkeypatch, state_path)
+    app = _discovery_disabled_app(_FakeJetBrains)
+
+    with TestClient(app):
+        assert list(app.state.observed_jetbrains_models) == ["jetbrains:claude-keep-1"]
+
+
+def test_model_list_include_governs_persisted_entries_on_save(monkeypatch, tmp_path, discovery_off):
+    import openai_compatible_bridge.providers.vertex as vertex_mod
+
+    monkeypatch.setattr(vertex_mod, "MODEL_LIST_INCLUDE", "jetbrains:claude-keep*")
+    state_path = tmp_path / "observed.json"
+    _set_observed_state_path(monkeypatch, state_path)
+    fake = _FakeJetBrains()
+    app = _discovery_disabled_app(lambda: fake)
+
+    with TestClient(app) as client:
+        for model in ("jetbrains:claude-drop-1", "jetbrains:claude-keep-1"):
+            response = client.post("/v1/chat/completions", json={
+                "model": model,
+                "messages": [{"role": "user", "content": "hi"}],
+            })
+            assert response.status_code == 200, response.text
+    assert "jetbrains:claude-drop-1" in app.state.observed_jetbrains_models
+    assert json.loads(state_path.read_text(encoding="utf-8")) == {
+        "version": 1,
+        "models": ["jetbrains:claude-keep-1"],
+    }
+
+
+@pytest.mark.parametrize("content", [
+    "{not-json",
+    "[]",
+    '{"version":2,"models":[]}',
+    '{"version":1,"models":{}}',
+])
+def test_malformed_persisted_state_warns_and_starts_empty(monkeypatch, tmp_path, caplog, content):
+    state_path = tmp_path / "observed.json"
+    state_path.write_text(content, encoding="utf-8")
+    _set_observed_state_path(monkeypatch, state_path)
+    app = _discovery_disabled_app(_FakeJetBrains)
+
+    with caplog.at_level(logging.WARNING, logger="openai_compatible_bridge"):
+        with TestClient(app) as client:
+            assert app.state.observed_jetbrains_models == {}
+            assert client.get("/v1/models/jetbrains:claude-sonnet-5-6").status_code == 404
+    assert any("observed JetBrains models" in record.message for record in caplog.records)
+
+
+def test_oversized_persisted_state_warns_and_starts_empty(monkeypatch, tmp_path, caplog):
+    state_path = tmp_path / "observed.json"
+    state_path.write_bytes(b" " * (main._OBSERVED_JETBRAINS_MODELS_FILE_MAX_BYTES + 1))
+    _set_observed_state_path(monkeypatch, state_path)
+    app = _discovery_disabled_app(_FakeJetBrains)
+
+    with caplog.at_level(logging.WARNING, logger="openai_compatible_bridge"):
+        with TestClient(app) as client:
+            assert app.state.observed_jetbrains_models == {}
+            assert client.get("/v1/models/jetbrains:claude-sonnet-5-6").status_code == 404
+    assert any("oversized observed JetBrains models" in record.message for record in caplog.records)
+
+
+def test_unwritable_observed_state_path_warns_without_failing_inference(monkeypatch, tmp_path, caplog, discovery_off):
+    blocking_file = tmp_path / "not-a-directory"
+    blocking_file.write_text("occupied", encoding="utf-8")
+    state_path = blocking_file / "observed.json"
+    _set_observed_state_path(monkeypatch, state_path)
+    fake = _FakeJetBrains()
+    app = _discovery_disabled_app(lambda: fake)
+
+    with TestClient(app) as client:
+        with caplog.at_level(logging.WARNING, logger="openai_compatible_bridge"):
+            response = client.post("/v1/chat/completions", json={
+                "model": "jetbrains:claude-sonnet-5-6",
+                "messages": [{"role": "user", "content": "hi"}],
+            })
+    assert response.status_code == 200, response.text
+    assert "jetbrains:claude-sonnet-5-6" in app.state.observed_jetbrains_models
+    assert any("could not persist observed JetBrains models" in record.message for record in caplog.records)
+
+
+def test_app_state_observed_path_overrides_environment(monkeypatch, tmp_path, discovery_off):
+    env_path = tmp_path / "env" / "observed.json"
+    state_path = tmp_path / "app-state" / "observed.json"
+    _set_observed_state_path(monkeypatch, env_path)
+    fake = _FakeJetBrains()
+    app = _discovery_disabled_app(lambda: fake)
+    app.state.observed_jetbrains_models_path = state_path
+
+    with TestClient(app) as client:
+        response = client.post("/v1/chat/completions", json={
+            "model": "jetbrains:claude-sonnet-5-6",
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+        assert response.status_code == 200, response.text
+    assert state_path.exists()
+    assert not env_path.exists()
+
+
+def test_failed_atomic_persist_leaves_no_temp_file(tmp_path, monkeypatch):
+    state_path = tmp_path / "state" / "observed.json"
+    state_path.parent.mkdir()
+    monkeypatch.setattr(main.os, "replace", lambda *_args: (_ for _ in ()).throw(OSError("simulated replace failure")))
+
+    with pytest.raises(OSError, match="simulated replace failure"):
+        main._write_observed_jetbrains_models(state_path, {"jetbrains:claude-sonnet-5-6": None})
+    assert list(state_path.parent.iterdir()) == []
+
+
+def test_concurrent_observations_leave_one_valid_state_file(tmp_path):
+    class State:
+        pass
+
+    state = State()
+    state.observed_jetbrains_models = {}
+    state.observed_jetbrains_models_path = tmp_path / "observed.json"
+    expected = {f"jetbrains:claude-model-{index}" for index in range(16)}
+
+    def observe(model):
+        main._observe_dynamic_jetbrains_model(state, model)
+
+    threads = [threading.Thread(target=observe, args=(model,)) for model in sorted(expected)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    payload = json.loads(state.observed_jetbrains_models_path.read_text(encoding="utf-8"))
+    assert payload["version"] == 1
+    assert set(payload["models"]) == expected
+    assert set(state.observed_jetbrains_models) == expected
+    names = {path.name for path in tmp_path.iterdir()}
+    assert names <= {"observed.json", "observed.json.lock"}
+    assert not any(name.startswith(".observed.json.") for name in names)
+
+
+def test_multi_writer_observations_merge_in_shared_state_file(tmp_path, monkeypatch, discovery_off):
+    state_path = tmp_path / "observed.json"
+    _set_observed_state_path(monkeypatch, state_path)
+    first_model = "jetbrains:claude-a"
+    second_model = "jetbrains:claude-b"
+    first_app = _discovery_disabled_app(_FakeJetBrains)
+    second_app = _discovery_disabled_app(_FakeJetBrains)
+
+    with TestClient(first_app) as first_client, TestClient(second_app) as second_client:
+        first_response = first_client.post("/v1/chat/completions", json={
+            "model": first_model,
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+        second_response = second_client.post("/v1/chat/completions", json={
+            "model": second_model,
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+
+    assert first_response.status_code == 200, first_response.text
+    assert second_response.status_code == 200, second_response.text
+    payload = json.loads(state_path.read_text(encoding="utf-8"))
+    assert payload["version"] == 1
+    assert set(payload["models"]) == {first_model, second_model}
+    assert len(payload["models"]) == 2
+    assert first_model in first_app.state.observed_jetbrains_models
+    assert second_model in second_app.state.observed_jetbrains_models
+
+
+def test_recency_reordering_does_not_rewrite_or_reorder_disk(tmp_path, monkeypatch):
+    class State:
+        pass
+
+    state = State()
+    state.observed_jetbrains_models = {}
+    state.observed_jetbrains_models_path = tmp_path / "observed.json"
+    first_model = "jetbrains:claude-first"
+    second_model = "jetbrains:claude-second"
+    writes = []
+    original_write = main._write_observed_jetbrains_models
+
+    def counting_write(path, observed):
+        writes.append(list(observed))
+        return original_write(path, observed)
+
+    monkeypatch.setattr(main, "_write_observed_jetbrains_models", counting_write)
+    main._observe_dynamic_jetbrains_model(state, first_model)
+    main._observe_dynamic_jetbrains_model(state, second_model)
+    assert writes == [[first_model], [first_model, second_model]]
+
+    write_count = len(writes)
+    main._observe_dynamic_jetbrains_model(state, first_model)
+
+    assert list(state.observed_jetbrains_models) == [second_model, first_model]
+    assert len(writes) == write_count
+    assert json.loads(state.observed_jetbrains_models_path.read_text(encoding="utf-8"))["models"] == [
+        first_model,
+        second_model,
+    ]
+
+
+def test_persistence_without_fcntl_warns_and_preserves_memory(tmp_path, monkeypatch, caplog):
+    class State:
+        pass
+
+    state = State()
+    state.observed_jetbrains_models = {}
+    state.observed_jetbrains_models_path = tmp_path / "observed.json"
+    model = "jetbrains:claude-no-fcntl"
+    monkeypatch.setattr(main, "fcntl", None)
+
+    with caplog.at_level(logging.WARNING, logger="openai_compatible_bridge"):
+        main._observe_dynamic_jetbrains_model(state, model)
+
+    assert model in state.observed_jetbrains_models
+    assert any("fcntl is unavailable" in record.message for record in caplog.records)
+
+
+def test_advisory_lock_wraps_read_merge_write(tmp_path, monkeypatch):
+    events = []
+
+    class FakeFcntl:
+        LOCK_EX = 11
+        LOCK_UN = 22
+
+        @staticmethod
+        def flock(fd, operation):
+            events.append(("flock", operation))
+
+    def load_models(_path):
+        events.append(("load",))
+        return {}
+
+    def write_models(_path, observed):
+        events.append(("write", tuple(observed)))
+
+    monkeypatch.setattr(main, "fcntl", FakeFcntl)
+    monkeypatch.setattr(main, "_load_observed_jetbrains_models", load_models)
+    monkeypatch.setattr(main, "_write_observed_jetbrains_models", write_models)
+
+    class State:
+        pass
+
+    state = State()
+    state.observed_jetbrains_models = {}
+    state.observed_jetbrains_models_path = tmp_path / "observed.json"
+    model = "jetbrains:claude-locked"
+    main._observe_dynamic_jetbrains_model(state, model)
+
+    assert events == [
+        ("flock", FakeFcntl.LOCK_EX),
+        ("load",),
+        ("write", (model,)),
+        ("flock", FakeFcntl.LOCK_UN),
+    ]
+
+
+def test_upstream_error_response_does_not_persist_observed_model(tmp_path, monkeypatch, discovery_off):
+    state_path = tmp_path / "observed.json"
+    _set_observed_state_path(monkeypatch, state_path)
+    fake = _FailingJetBrains()
+    app = _discovery_disabled_app(lambda: fake)
+
+    with TestClient(app) as client:
+        response = client.post("/v1/chat/completions", json={
+            "model": "jetbrains:claude-typo-not-real",
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+        assert response.status_code == 404
+        assert client.get("/v1/models/jetbrains:claude-typo-not-real").status_code == 404
+    assert not state_path.exists()
+
+
+class _EmptyStreamJetBrains(_FakeJetBrains):
+    async def stream_chat(self, **kwargs):
+        self.calls.append(kwargs)
+        return
+        yield  # pragma: no cover - keeps this an async generator
+
+
+def test_empty_stream_response_does_not_persist_observed_model(tmp_path, monkeypatch, discovery_off):
+    state_path = tmp_path / "observed.json"
+    _set_observed_state_path(monkeypatch, state_path)
+    fake = _EmptyStreamJetBrains()
+    app = _discovery_disabled_app(lambda: fake)
+
+    with TestClient(app) as client:
+        client.post("/v1/chat/completions", json={
+            "model": "jetbrains:claude-empty-stream",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": True,
+        })
+        assert client.get("/v1/models/jetbrains:claude-empty-stream").status_code == 404
+    assert not state_path.exists()
 
 
 # --- 6. Observation cap eviction and canonical keys --------------------------------
