@@ -80,6 +80,21 @@ def test_configured_origin_allows_vertex_embedding_header_preflight(monkeypatch)
     assert response.headers["access-control-allow-origin"] == "http://localhost:3000"
 
 
+def test_unlisted_browser_sdk_header_is_rejected_until_explicitly_allowlisted(monkeypatch):
+    with _client(monkeypatch, "http://localhost:3000") as client:
+        response = client.options(
+            "/v1/chat/completions",
+            headers={
+                "Origin": "http://localhost:3000",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "x-stainless-os, authorization, content-type",
+            },
+        )
+
+    assert response.status_code == 400
+    assert "x-stainless-os" not in response.headers.get("access-control-allow-headers", "").lower()
+
+
 def test_wildcard_origin_is_ignored(monkeypatch):
     with _client(monkeypatch, "*") as client:
         response = client.get("/healthz", headers={"Origin": "https://untrusted.example"})
